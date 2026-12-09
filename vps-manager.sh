@@ -3596,21 +3596,26 @@ check_trials() {
 }
 
 submenu_create() {
-    # $1=proto $2=label — submenu Buat Akun: akun biasa atau Trial 30 mnt / 1 jam.
+    # $1=proto $2=label — submenu Buat Akun: akun biasa atau Trial 30 mnt / 1 jam,
+    # plus List dan Hapus akun protokol ini (dipindah dari menu utama 9 Des 2026).
     local proto="$1" label="$2"
     while true; do
-        echo "================= BUAT AKUN ${label} ================="
+        echo "================= ${label} ================="
         echo "  1) Buat Akun (masa aktif hari)"
         echo "  2) Trial 30 menit"
         echo "  3) Trial 1 jam"
+        echo "  4) List Akun"
+        echo "  5) Hapus Akun"
         echo "  0) Kembali"
         echo "----------------------------------------------------------"
         local pilih=""
-        read -r -p "Pilih [0-3]: " pilih || return 0
+        read -r -p "Pilih [0-5]: " pilih || return 0
         case "$pilih" in
             1) create_account "$proto"; return 0 ;;
             2) create_trial "$proto" 30; return 0 ;;
             3) create_trial "$proto" 60; return 0 ;;
+            4) list_accounts "$proto" ;;
+            5) delete_account "$proto" ;;
             0) return 0 ;;
             *) error "Pilihan tidak valid: ${pilih}" ;;
         esac
@@ -3622,14 +3627,17 @@ submenu_create() {
 # List, hapus, perpanjang
 # -----------------------------------------------------------------------------
 list_accounts() {
+    # $1=protocol (opsional) — bila diisi, hanya tampilkan akun protokol itu
+    # (dipakai submenu per-protokol); bila kosong, tampilkan semua akun.
+    local proto_filter="${1:-}"
     check_expired_quiet
     local total now_epoch
     now_epoch=$(date +%s)
-    total=$(jq -r '.accounts | length' "$STATE_FILE")
+    total=$(jq -r --arg p "$proto_filter" '[.accounts[] | select($p == "" or .protocol == $p)] | length' "$STATE_FILE")
     echo "================= DAFTAR AKUN (${total}) ================="
     printf '%-8s %-18s %-12s %-10s %-8s\n' "PROTOKOL" "NAMA" "EXPIRED" "STATUS" "LIMIT-IP"
     echo "----------------------------------------------------------"
-    jq -r '.accounts | sort_by(.expiry)[] | [.protocol, .name, .expiry, .status, (.limit_ip // "-" | tostring), (.trial_until // 0)] | @tsv' "$STATE_FILE" \
+    jq -r --arg p "$proto_filter" '.accounts | sort_by(.expiry)[] | select($p == "" or .protocol == $p) | [.protocol, .name, .expiry, .status, (.limit_ip // "-" | tostring), (.trial_until // 0)] | @tsv' "$STATE_FILE" \
         | while IFS=$'\t' read -r proto name exp status lip trial_until; do
             local mark=""
             if is_expired "$exp" && [[ "$status" == "active" ]]; then mark=" (LEWAT!)"; fi
@@ -3642,29 +3650,31 @@ list_accounts() {
         done
     echo "----------------------------------------------------------"
     local expiring
-    expiring=$(jq -r --arg today "$(today_iso)" --arg soon "$(date -d '+3 days' '+%F')" \
-        '[.accounts[] | select(.status=="active" and .expiry >= $today and .expiry <= $soon)] | length' "$STATE_FILE")
+    expiring=$(jq -r --arg p "$proto_filter" --arg today "$(today_iso)" --arg soon "$(date -d '+3 days' '+%F')" \
+        '[.accounts[] | select(($p == "" or .protocol == $p) and .status=="active" and .expiry >= $today and .expiry <= $soon)] | length' "$STATE_FILE")
     echo "Akun hampir expired (<=3 hari): ${expiring}"
 }
 
 select_account() {
+    # $1=protocol (opsional) — bila diisi, hanya tampilkan akun protokol itu.
     # Pilih akun dari daftar bernomor. Daftar dicetak ke STDERR, hasilnya
     # ("proto<TAB>name") ke STDOUT, agar pemanggil bisa menangkap hasilnya
     # via $(...) tanpa ikut menangkap daftarnya. Return 1 bila tidak ada
     # akun / batal (0) / nomor tidak valid.
+    local proto_filter="${1:-}"
     check_expired_quiet
     local total
-    total=$(jq -r '.accounts | length' "$STATE_FILE" 2>/dev/null || echo 0)
+    total=$(jq -r --arg p "$proto_filter" '[.accounts[] | select($p == "" or .protocol == $p)] | length' "$STATE_FILE" 2>/dev/null || echo 0)
     total=${total:-0}
     if [[ "$total" -eq 0 ]]; then
         info "Belum ada akun."
         return 1
     fi
     local -a protos names exps stats
-    mapfile -t protos < <(jq -r '.accounts | sort_by(.expiry)[].protocol' "$STATE_FILE")
-    mapfile -t names  < <(jq -r '.accounts | sort_by(.expiry)[].name' "$STATE_FILE")
-    mapfile -t exps   < <(jq -r '.accounts | sort_by(.expiry)[].expiry' "$STATE_FILE")
-    mapfile -t stats  < <(jq -r '.accounts | sort_by(.expiry)[].status' "$STATE_FILE")
+    mapfile -t protos < <(jq -r --arg p "$proto_filter" '.accounts | sort_by(.expiry)[] | select($p == "" or .protocol == $p) | .protocol' "$STATE_FILE")
+    mapfile -t names  < <(jq -r --arg p "$proto_filter" '.accounts | sort_by(.expiry)[] | select($p == "" or .protocol == $p) | .name' "$STATE_FILE")
+    mapfile -t exps   < <(jq -r --arg p "$proto_filter" '.accounts | sort_by(.expiry)[] | select($p == "" or .protocol == $p) | .expiry' "$STATE_FILE")
+    mapfile -t stats  < <(jq -r --arg p "$proto_filter" '.accounts | sort_by(.expiry)[] | select($p == "" or .protocol == $p) | .status' "$STATE_FILE")
     echo "================= PILIH AKUN (${total}) =================" >&2
     local i mark
     for i in "${!names[@]}"; do
@@ -3701,7 +3711,7 @@ delete_account() {
             return 1
         fi
         local chosen
-        chosen=$(select_account) || return 0
+        chosen=$(select_account "$proto") || return 0
         proto=$(printf '%s' "$chosen" | cut -f1)
         name=$(printf '%s' "$chosen" | cut -f2)
     fi
@@ -6429,12 +6439,11 @@ _vm_traffic_kv() {
 show_menu() {
     _vm_set_width
     _vm_top
-    _vm_menu_row "01" "Buat Akun SSH" "07" "Perpanjang Akun"
-    _vm_menu_row "02" "Buat Akun VMess" "08" "Link Akun"
-    _vm_menu_row "03" "Buat Akun VLESS" "09" "Uninstall Bersih"
-    _vm_menu_row "04" "Buat Akun Trojan" "10" "Bot Telegram"
-    _vm_menu_row "05" "List Semua Akun" "11" "Features"
-    _vm_menu_row "06" "Hapus Akun" "12" "Buat Akun Shadowsocks"
+    _vm_menu_row "01" "Buat Akun SSH" "06" "Perpanjang Akun"
+    _vm_menu_row "02" "Buat Akun VMess" "07" "Link Akun"
+    _vm_menu_row "03" "Buat Akun VLESS" "08" "Uninstall Bersih"
+    _vm_menu_row "04" "Buat Akun Trojan" "09" "Bot Telegram"
+    _vm_menu_row "05" "Buat Akun Shadowsocks" "10" "Features"
     _vm_menu_row "00" "Keluar" "" ""
     _vm_bot
     echo
@@ -6453,19 +6462,20 @@ menu_loop() {
         # (9 Des 2026) — install VPS baru tetap lewat command-line (main ->
         # do_install), bukan dari menu, supaya tidak tertekan tanpa sengaja
         # di VPS live (menu 1 bisa menghapus lokasi /panel/ di nginx).
+        # List dan Hapus akun TIDAK lagi di menu utama (dipindah ke submenu
+        # per-protokol sejak 9 Des 2026) — submenu_create memanggil
+        # list_accounts/delete_account dengan filter protokolnya.
         case "$pilih" in
             1)  submenu_create ssh "SSH" || warn "Buat akun SSH tidak selesai — kembali ke menu." ;;
             2)  submenu_create vmess "VMess" || warn "Buat akun VMess tidak selesai — kembali ke menu." ;;
             3)  submenu_create vless "VLESS" || warn "Buat akun VLESS tidak selesai — kembali ke menu." ;;
             4)  submenu_create trojan "Trojan" || warn "Buat akun Trojan tidak selesai — kembali ke menu." ;;
-            5)  list_accounts || warn "List akun gagal — kembali ke menu." ;;
-            6)  delete_account || warn "Hapus akun tidak selesai — kembali ke menu." ;;
-            7)  renew_account || warn "Perpanjang tidak selesai — kembali ke menu." ;;
-            8)  show_link || warn "Tampilkan link gagal — kembali ke menu." ;;
-            9)  do_uninstall || warn "Uninstall tidak selesai — kembali ke menu." ;;
-            10) submenu_bot || warn "Menu bot tidak selesai — kembali ke menu." ;;
-            11) submenu_features || warn "Menu features tidak selesai — kembali ke menu." ;;
-            12) submenu_create ss "Shadowsocks" || warn "Buat akun Shadowsocks tidak selesai — kembali ke menu." ;;
+            5)  submenu_create ss "Shadowsocks" || warn "Buat akun Shadowsocks tidak selesai — kembali ke menu." ;;
+            6)  renew_account || warn "Perpanjang tidak selesai — kembali ke menu." ;;
+            7)  show_link || warn "Tampilkan link gagal — kembali ke menu." ;;
+            8)  do_uninstall || warn "Uninstall tidak selesai — kembali ke menu." ;;
+            9)  submenu_bot || warn "Menu bot tidak selesai — kembali ke menu." ;;
+            10) submenu_features || warn "Menu features tidak selesai — kembali ke menu." ;;
             0)  echo "Sampai jumpa!"; exit 0 ;;
             *)  error "Pilihan tidak valid: ${pilih}" ;;
         esac
