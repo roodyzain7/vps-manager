@@ -6159,11 +6159,11 @@ _vm_term_cols() {
     local c rows cols i
     for i in 1 2 3; do
         read -r rows cols <<EOF
-$(stty size 2>/dev/null)
+$(stty size 2>/dev/null || true)
 EOF
         case "$cols" in ''|*[!0-9]*) cols= ;; esac
         if [ -n "$cols" ] && [ "$cols" -gt 0 ] 2>/dev/null; then printf '%s' "$cols"; return; fi
-        c=$(tput cols 2>/dev/null)
+        c=$(tput cols 2>/dev/null || true)
         case "$c" in ''|*[!0-9]*) c= ;; esac
         if [ -n "$c" ] && [ "$c" -gt 0 ] 2>/dev/null; then printf '%s' "$c"; return; fi
         sleep 0.2
@@ -6194,7 +6194,9 @@ _vm_kv() {
 # Banner atas: latar merah, teks hijau terang di tengah, bingkai biru.
 _vm_banner() {
     local text="ROODYZAIN"
-    local pad=$(( (VM_BW - ${#text}) / 2 )) padr=$(( VM_BW - ${#text} - pad ))
+    local pad padr
+    pad=$(( (VM_BW - ${#text}) / 2 ))
+    padr=$(( VM_BW - ${#text} - pad ))
     printf '%b│%b' "$C_BLUE" "$C_RESET"
     printf '%b' "$C_RED_BG"
     printf '%*s' "$pad" ""
