@@ -91,15 +91,16 @@ readonly DROPBEAR_URL_OLD="https://matt.ucc.asn.au/dropbear/releases/dropbear-20
 readonly DROPBEAR_VER_NEW="2026.94"
 readonly DROPBEAR_URL_NEW="https://matt.ucc.asn.au/dropbear/releases/dropbear-2026.94.tar.bz2"
 readonly DROPBEAR_BIN_DIR="/usr/local/sbin"
-# SlowDNS (DNS Tunnel, dnstt) — implementasi sendiri dari source resmi.
-# dnstt-server di UDP 53 (bind IP lokal / 0.0.0.0) -> sslh 127.0.0.1:2222 -> SSH 22 /
-# Xray VLESS TCP 127.0.0.1:10086. Domain tunnel: slow.<domain>.
-readonly SLOWDNS_DIR="/etc/dnstt"
-readonly SLOWDNS_BIN="/usr/local/bin/dnstt-server"
-readonly SLOWDNS_SRC_URL="https://www.bamsoftware.com/software/dnstt/dnstt-20220208.zip"
+# SlowDNS (DNS Tunnel) — server standalone baru (khusus HTTP Custom).
+# Binary dibundel di repo sebagai base64 (fodder/slowdns/), diunduh +
+# diverifikasi SHA-256 saat install. Forward langsung ke SSH 127.0.0.1:22
+# (TIDAK lagi pakai dnstt-server + sslh + inbound Xray — diganti 9 Des 2026).
+# Domain tunnel: slow.<domain>.
+readonly SLOWDNS_DIR="/root/slowdns"
+readonly SLOWDNS_BIN="/root/slowdns/slowdns"
+readonly SLOWDNS_SHA256="4a455c89e219cc7d045beaf425f3870a023056bbe593aeb9be55f2f2948f98b7"
+readonly SLOWDNS_B64_BASE="https://raw.githubusercontent.com/roodyzain7/vps-manager/main/fodder/slowdns/slowdns.b64"
 readonly SLOWDNS_UDP_PORT=53
-readonly SLOWDNS_MUX_PORT=2222
-readonly SLOWDNS_XRAY_PORT=10086
 readonly OVPN_DIR="/etc/openvpn/server"
 readonly OVPN_WS_DIR="/opt/ws-ovpn"
 
@@ -1095,11 +1096,11 @@ install_reality() {
     info "ShortId: ${sid} | SNI tujuan: www.microsoft.com"
 }
 
-# SlowDNS (DNS Tunnel) — dnstt-server + sslh + Xray VLESS TCP.
-# Implementasi sendiri dari source resmi dnstt (bamsoftware.com, David
-# Fifield, public domain/CC0). TIDAK memakai file dari zip SLOWDNSWIBU.
-# Alur: klien SlowDNS -> DNS query *.slow.<domain> (UDP 53, dnstt-server)
-# -> sslh 127.0.0.1:2222 -> SSH 127.0.0.1:22 atau Xray VLESS 10086.
+# SlowDNS (DNS Tunnel) — server standalone baru (khusus HTTP Custom).
+# Binary dibundel di repo sebagai base64 (fodder/slowdns/), diunduh +
+# diverifikasi SHA-256 saat install. TIDAK memakai file dari zip SLOWDNSWIBU.
+# Alur: klien SlowDNS -> DNS query *.slow.<domain> (UDP 53, slowdns)
+# -> SSH 127.0.0.1:22 langsung. Dukung TXT, NULL, ST, FT, RX, VX.
 # Syarat: user tambah record DNS (A ns-slow -> IP VPS, NS slow ->
 # ns-slow.<domain>) di penyedia domain — lihat slowdns_info().
 slowdns_domain() {
@@ -1109,92 +1110,60 @@ slowdns_domain() {
     if [[ -n "$d" ]]; then echo "slow.$d"; else echo ""; fi
 }
 
-slowdns_build_dnstt() {
-    # Build dnstt-server dari source resmi (bamsoftware.com) dengan Go.
-    # Return 0 bila binary sudah ada atau berhasil di-build.
+slowdns_install_binary() {
+    # Pasang binary slowdns baru dari base64 yang dibundel di repo
+    # (fodder/slowdns/slowdns.b64.part00-01), verifikasi SHA-256.
+    # Return 0 bila binary sudah ada dan checksum cocok.
     if [[ -x "$SLOWDNS_BIN" ]]; then
-        info "dnstt-server sudah ada ($SLOWDNS_BIN)."
-        return 0
+        local cur
+        cur=$(sha256sum "$SLOWDNS_BIN" 2>/dev/null | awk '{print $1}')
+        if [[ "$cur" == "$SLOWDNS_SHA256" ]]; then
+            info "slowdns sudah ada dan checksum cocok ($SLOWDNS_BIN)."
+            return 0
+        fi
+        warn "slowdns lama/rusak (checksum beda) — unduh ulang."
     fi
-    info "Build dnstt-server dari source resmi (butuh Go, ~1-2 menit)..."
-    fix_dns
-    DEBIAN_FRONTEND=noninteractive apt-get install -y golang-go unzip 2>/dev/null \
-        || { error "Gagal install Go/unzip — cek apt."; return 1; }
+    info "Unduh binary slowdns baru dari GitHub (2 bagian base64)..."
     local tmpdir
-    tmpdir=$(mktemp -d /tmp/dnstt-build-XXXXXX) || { error "Gagal buat folder build."; return 1; }
-    if ! curl -fsSL --max-time 120 --retry 2 "$SLOWDNS_SRC_URL" -o "$tmpdir/dnstt.zip" 2>/dev/null; then
-        error "Gagal unduh source dnstt dari $SLOWDNS_SRC_URL — cek internet/DNS."
+    tmpdir=$(mktemp -d /tmp/slowdns-install-XXXXXX) || { error "Gagal buat folder unduh."; return 1; }
+    if ! curl -fsSL --max-time 120 --retry 2 "${SLOWDNS_B64_BASE}.part00" -o "$tmpdir/part00" 2>/dev/null \
+        || ! curl -fsSL --max-time 120 --retry 2 "${SLOWDNS_B64_BASE}.part01" -o "$tmpdir/part01" 2>/dev/null; then
+        error "Gagal unduh binary slowdns dari GitHub — cek internet/DNS."
         rm -rf "$tmpdir"; return 1
     fi
-    if ! unzip -q "$tmpdir/dnstt.zip" -d "$tmpdir" 2>/dev/null; then
-        error "Source dnstt rusak / gagal ekstrak."
+    if ! cat "$tmpdir/part00" "$tmpdir/part01" | base64 -d > "$tmpdir/slowdns" 2>/dev/null; then
+        error "Gagal decode base64 slowdns."
         rm -rf "$tmpdir"; return 1
     fi
-    local srcdir
-    srcdir=$(find "$tmpdir" -mindepth 1 -maxdepth 1 -type d -name "dnstt-20*" | head -1)
-    [[ -n "$srcdir" ]] || { error "Folder source dnstt tidak ketemu."; rm -rf "$tmpdir"; return 1; }
-    (
-        cd "$srcdir/dnstt-server" || exit 1
-        go build -o "$SLOWDNS_BIN" . || exit 1
-    ) || {
-        error "Build dnstt-server gagal."
+    local got
+    got=$(sha256sum "$tmpdir/slowdns" 2>/dev/null | awk '{print $1}')
+    if [[ "$got" != "$SLOWDNS_SHA256" ]]; then
+        error "Checksum slowdns TIDAK COCOK (dapat $got) — batal pasang."
         rm -rf "$tmpdir"; return 1
-    }
-    chmod +x "$SLOWDNS_BIN" 2>/dev/null || true
+    fi
+    mkdir -p "$SLOWDNS_DIR"
+    install -m 0755 "$tmpdir/slowdns" "$SLOWDNS_BIN" \
+        || { error "Gagal pasang binary slowdns ke $SLOWDNS_BIN."; rm -rf "$tmpdir"; return 1; }
     rm -rf "$tmpdir"
-    info "dnstt-server berhasil di-build: $SLOWDNS_BIN"
+    info "slowdns berhasil dipasang: $SLOWDNS_BIN"
     return 0
 }
 
 slowdns_ensure_keys() {
-    # Keypair dnstt di /etc/dnstt/server.key + server.pub.
+    # Keypair slowdns di $SLOWDNS_DIR/server.key + server.pub.
     mkdir -p "$SLOWDNS_DIR"
     if [[ ! -f "$SLOWDNS_DIR/server.key" || ! -f "$SLOWDNS_DIR/server.pub" ]]; then
         "$SLOWDNS_BIN" -gen-key -privkey-file "$SLOWDNS_DIR/server.key" -pubkey-file "$SLOWDNS_DIR/server.pub" \
-            || { error "Gagal buat keypair dnstt."; return 1; }
+            || { error "Gagal buat keypair slowdns."; return 1; }
         chmod 600 "$SLOWDNS_DIR/server.key" 2>/dev/null || true
     fi
     return 0
 }
 
-setup_sslh() {
-    # sslh multiplexer di 127.0.0.1:2222: SSH -> 127.0.0.1:22,
-    # protokol lain -> Xray VLESS TCP 127.0.0.1:10086.
-    # Matikan sslh lama dulu (bila ada) supaya port 2222 bebas.
-    systemctl stop sslh 2>/dev/null || true
-    pkill -x sslh 2>/dev/null || true
-    sleep 1
-    DEBIAN_FRONTEND=noninteractive apt-get install -y sslh 2>/dev/null \
-        || { warn "Install sslh gagal (apt) — coba manual: apt install sslh."; return 1; }
-    cat > /etc/systemd/system/sslh.service <<EOF
-[Unit]
-Description=SSLH protocol multiplexer (vps-manager, SlowDNS)
-After=network.target
-[Service]
-Type=simple
-ExecStart=/usr/sbin/sslh -f -p 127.0.0.1:$SLOWDNS_MUX_PORT --ssh=127.0.0.1:22 --anyprot=127.0.0.1:$SLOWDNS_XRAY_PORT
-Restart=always
-RestartSec=5
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload 2>/dev/null || true
-    systemctl enable sslh 2>/dev/null || true
-    systemctl restart sslh 2>/dev/null || systemctl start sslh 2>/dev/null \
-        || { warn "sslh gagal start — cek: systemctl status sslh"; return 1; }
-    sleep 1
-    if port_tcp "$SLOWDNS_MUX_PORT"; then
-        info "sslh jalan (127.0.0.1:$SLOWDNS_MUX_PORT)."
-    else
-        warn "sslh tidak mendengarkan di $SLOWDNS_MUX_PORT — cek: systemctl status sslh"
-        return 1
-    fi
-    return 0
-}
-
 setup_slowdns() {
-    # Pasang SlowDNS lengkap: dnstt-server + kunci + service + sslh +
-    # inbound Xray VLESS TCP 10086. Domain tunnel: slow.<domain>.
+    # Pasang SlowDNS standalone (binary baru): binary + kunci + service,
+    # forward langsung ke SSH 127.0.0.1:22. Domain tunnel: slow.<domain>.
+    # TIDAK lagi pakai dnstt-server (build Go) + sslh + inbound Xray.
     local domain vps_ip
     domain=$(slowdns_domain)
     [[ -n "$domain" ]] || { error "Domain utama belum ada di state — install vps-manager dulu (mode Domain)."; return 1; }
@@ -1205,49 +1174,76 @@ setup_slowdns() {
     # privat, mis. 10.3.0.4) — bind ke IP publik gagal "cannot assign
     # requested address". Bind ke IP lokal (sumber default route) atau
     # 0.0.0.0 bila deteksi gagal; trafik ke IP publik diteruskan NAT.
-    local bind_ip
+    local bind_ip iface
     bind_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
     [[ -n "$bind_ip" ]] || bind_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
     # JANGAN fallback ke 0.0.0.0: di Ubuntu, 0.0.0.0:53 bentrok dengan
     # systemd-resolved (127.0.0.53:53) -> "bind: address already in use".
     [[ -n "$bind_ip" ]] || bind_ip="0.0.0.0"
-    slowdns_build_dnstt || return 1
+    iface=$(ip -o -4 address show to "$bind_ip/32" 2>/dev/null | awk '{print $2}' | head -1)
+    [[ -n "$iface" ]] || iface="eth0"
+    # Matikan + nonaktifkan service lama (dnstt-server + sslh) bila ada,
+    # supaya UDP 53 bebas dan tidak ada sisa service lama yang jalan.
+    systemctl stop dnstt-server 2>/dev/null || true
+    systemctl disable dnstt-server 2>/dev/null || true
+    systemctl stop sslh 2>/dev/null || true
+    systemctl disable sslh 2>/dev/null || true
+    pkill -x sslh 2>/dev/null || true
+    slowdns_install_binary || return 1
     slowdns_ensure_keys || return 1
-    # Service dnstt-server: UDP <IP lokal>:53, forward ke sslh 2222.
-    cat > /etc/systemd/system/dnstt-server.service <<EOF
+    # Config (format sama seperti install.sh paket SlowDNS).
+    cat > "$SLOWDNS_DIR/slowdns.env" <<EOF
+SLOWDNS_BINARY="slowdns"
+SLOWDNS_UDP_ADDR="$bind_ip:$SLOWDNS_UDP_PORT"
+SLOWDNS_PRIVKEY_FILE="$SLOWDNS_DIR/server.key"
+SLOWDNS_DOMAIN="$domain"
+SLOWDNS_UPSTREAM_ADDR="127.0.0.1:22"
+SLOWDNS_EXTRA_ARGS=""
+SLOWDNS_DIRECT_IPV4=""
+SLOWDNS_DIRECT_INTERFACE=""
+SLOWDNS_DIRECT_BINDINGS="$bind_ip,$iface"
+EOF
+    chmod 600 "$SLOWDNS_DIR/slowdns.env" 2>/dev/null || true
+    # Service slowdns: UDP <IP lokal>:53, forward ke SSH 127.0.0.1:22.
+    # NOTRACK iptables di ExecStartPre/ExecStopPost (cek dulu pakai -C
+    # supaya tidak dobel tiap restart) — seperti install.sh paket SlowDNS.
+    cat > /etc/systemd/system/slowdns.service <<EOF
 [Unit]
-Description=DNSTT SlowDNS server (vps-manager)
-After=network.target
+Description=SlowDNS server (vps-manager)
+After=network-online.target
+Wants=network-online.target
+
 [Service]
-Type=simple
-ExecStart=$SLOWDNS_BIN -udp $bind_ip:$SLOWDNS_UDP_PORT -privkey-file $SLOWDNS_DIR/server.key $domain 127.0.0.1:$SLOWDNS_MUX_PORT
-Restart=always
-RestartSec=5
+WorkingDirectory=$SLOWDNS_DIR
+EnvironmentFile=$SLOWDNS_DIR/slowdns.env
+ExecStart=$SLOWDNS_BIN -udp \${SLOWDNS_UDP_ADDR} -privkey-file \${SLOWDNS_PRIVKEY_FILE} \${SLOWDNS_DOMAIN} \${SLOWDNS_UPSTREAM_ADDR}
+ExecStartPre=/bin/bash -c '/sbin/iptables -t raw -C PREROUTING -i $iface -d $bind_ip -p udp --dport 53 -m comment --comment slowdns-direct -j CT --notrack 2>/dev/null || /sbin/iptables -t raw -I PREROUTING 1 -i $iface -d $bind_ip -p udp --dport 53 -m comment --comment slowdns-direct -j CT --notrack'
+ExecStartPre=/bin/bash -c '/sbin/iptables -t raw -C OUTPUT -s $bind_ip -p udp --sport 53 -m comment --comment slowdns-direct -j CT --notrack 2>/dev/null || /sbin/iptables -t raw -I OUTPUT 1 -s $bind_ip -p udp --sport 53 -m comment --comment slowdns-direct -j CT --notrack'
+ExecStopPost=/bin/bash -c '/sbin/iptables -t raw -D PREROUTING -i $iface -d $bind_ip -p udp --dport 53 -m comment --comment slowdns-direct -j CT --notrack 2>/dev/null || true'
+ExecStopPost=/bin/bash -c '/sbin/iptables -t raw -D OUTPUT -s $bind_ip -p udp --sport 53 -m comment --comment slowdns-direct -j CT --notrack 2>/dev/null || true'
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=1048576
+
 [Install]
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload 2>/dev/null || true
-    systemctl enable dnstt-server 2>/dev/null || true
-    setup_sslh || return 1
-    # Rebuild config Xray (inbound vless-slowdns 10086 DIHAPUS 9 Des 2026 —
-    # SlowDNS kini server standalone, bukan DNSTT Xray).
-    build_xray_config || return 1
-    systemctl restart xray 2>/dev/null || systemctl start xray 2>/dev/null || true
-    systemctl restart dnstt-server 2>/dev/null || systemctl start dnstt-server 2>/dev/null \
-        || { warn "dnstt-server gagal start — cek: systemctl status dnstt-server (port 53 mungkin dipakai layanan lain)."; return 1; }
+    systemctl enable slowdns 2>/dev/null || true
+    systemctl restart slowdns 2>/dev/null || systemctl start slowdns 2>/dev/null \
+        || { warn "slowdns gagal start — cek: systemctl status slowdns (port 53 mungkin dipakai layanan lain)."; return 1; }
     sleep 1
     if chk_slowdns; then
         info "SlowDNS jalan (UDP $bind_ip:$SLOWDNS_UDP_PORT, domain $domain; IP publik $vps_ip)."
         ufw allow 53/udp 2>/dev/null || true
     else
-        warn "SlowDNS belum jalan — cek: systemctl status dnstt-server"
+        warn "SlowDNS belum jalan — cek: systemctl status slowdns"
         return 1
     fi
     return 0
 }
 
-chk_slowdns() { svc_active dnstt-server && port_udp "$SLOWDNS_UDP_PORT"; }
-chk_sslh() { svc_active sslh && port_tcp "$SLOWDNS_MUX_PORT"; }
+chk_slowdns() { svc_active slowdns && port_udp "$SLOWDNS_UDP_PORT"; }
 
 slowdns_info() {
     # Tampilkan info SlowDNS: domain, pubkey, record DNS yang harus ditambah.
@@ -1265,7 +1261,7 @@ slowdns_info() {
     echo "  NS  slow     -> ns-slow.${domain#slow.}"
     echo ""
     echo "Klien: aplikasi SlowDNS / HTTP Custom (mode SlowDNS) dengan"
-    echo "Nameserver: $domain, Public Key di atas, akun SSH/VLESS biasa."
+    echo "Nameserver: $domain, Public Key di atas, akun SSH biasa."
     echo "Catatan: port UDP 53 harus terbuka di firewall VPS."
 }
 
@@ -5008,7 +5004,6 @@ feat_running_service() {
     svc_line "BadVPN 7300" chk_badvpn7300
     svc_line "Dropbear $(dropbear_current_version)" chk_dropbear
     svc_line "SlowDNS" chk_slowdns
-    svc_line "SSLH" chk_sslh
     svc_line "Haproxy" chk_haproxy
     svc_line "Crons" chk_crons
     svc_line "Nginx Webserver" chk_nginx

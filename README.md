@@ -412,13 +412,15 @@ OTHER
                                 karena binary sudah ada. Running Service
                                 menampilkan versi aktif, misal
                                 "Dropbear 2019.78".)
- 30.) Install SlowDNS     (DNS Tunnel dnstt: dnstt-server di UDP
-                                53, bind IP lokal/0.0.0.0 (domain
-                                slow.<domain>) ->
-                                sslh 127.0.0.1:2222 -> SSH 22 atau Xray
-                                VLESS TCP 127.0.0.1:10086. Build dari
-                                source resmi bamsoftware.com (Go).
-                                Kunci di /etc/dnstt/server.key+pub.
+ 30.) Install SlowDNS     (DNS Tunnel: server standalone baru di UDP
+                                53, bind IP lokal (domain
+                                slow.<domain>) -> SSH 127.0.0.1:22
+                                langsung. Binary dibundel di repo
+                                (fodder/slowdns/, base64, verifikasi
+                                SHA-256) — TIDAK lagi build dnstt-server
+                                dari source + sslh + inbound Xray
+                                (diganti 9 Des 2026).
+                                Kunci di /root/slowdns/server.key+pub.
                                 WAJIB tambah record DNS: A ns-slow ->
                                 IP VPS, NS slow -> ns-slow.<domain>.
                                 Klien: aplikasi SlowDNS / HTTP Custom
