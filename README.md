@@ -225,9 +225,11 @@ password tampil di setting itu sebagai `host:port@name:password`
 (password SSH disimpan di `/etc/vps-manager/state.json`, mode 600,
 hanya root yang bisa baca). Akun SSH lama (dibuat sebelum password
 disimpan) tetap tampil sebagai `host:port@name` saja. Jalurnya sudah
-disiapkan script: Nginx meneruskan handshake WebSocket di root `/`
-(tanpa path) **dan** di `/ssh-ws` — di port 80 maupun 443 — ke
-jembatan ws-epro (`127.0.0.1:10090`) → SSH port 22. HTTP biasa di
+disiapkan script: HAProxy meneruskan handshake WebSocket di root `/`
+(tanpa path) **langsung** ke jembatan ws-epro (`127.0.0.1:10090`) →
+SSH port 22 — sama seperti di `/ssh-ws` — di port 80 maupun 443.
+(Nginx internal juga tetap meneruskan root `/` + WebSocket ke ws-epro
+sebagai cadangan.) HTTP biasa di
 root tetap 200 OK di kedua port. **SSH mentah kini juga jalan di
 port 80 dan 443** (HAProxy mendeteksi `SSH-` dan meneruskan ke
 OpenSSH 22), jadi `ssh -p 80 user@domain` dan `ssh -p 443 user@domain`
@@ -319,7 +321,11 @@ OTHER
                                 tun 10.10.0.0/24 — service "OpenVPN SSL"),
                                 dan UDP (UDP 1194, tun 10.11.0.0/24 —
                                 service "OpenVPN UDP"; TCP dan UDP 1194
-                                tidak bentrok). Lalu buat akun klien contoh
+                                tidak bentrok). Port 1194/tcp, 1194/udp,
+                                dan 1195/tcp ikut dibuka di UFW (bila
+                                aktif) — sebelumnya lupa, jadi OpenVPN
+                                langsung diblokir UFW dan hanya 443
+                                WS-SSL yang tembus. Lalu buat akun klien contoh
                                 "ovpn" 30 hari. Service "OpenVPN WS-SSL",
                                 "OpenVPN SSL", "OpenVPN UDP", dan "OHP
                                 OpenVPN" (8383 -> OpenVPN SSL 1195) di

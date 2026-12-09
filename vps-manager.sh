@@ -2185,6 +2185,14 @@ EOF
         iptables -t nat -A POSTROUTING -s "${OVPN_UDP_SUBNET}/24" -o "$out_iface" -j MASQUERADE 2>/dev/null || warn "Gagal menambah NAT MASQUERADE UDP (klien OpenVPN UDP mungkin tidak bisa internet)."
     fi
     if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save 2>/dev/null || true; fi
+    # 4b. Buka port OpenVPN di UFW (bila ada): UFW default deny memblokir
+    # koneksi langsung 1194/1195 — tanpa ini hanya 443 WS-SSL yang tembus.
+    # ufw allow idempotent; diam bila ufw tidak terpasang.
+    if command -v ufw >/dev/null 2>&1; then
+        ufw allow "$OVPN_SERVER_PORT/tcp" 2>/dev/null || true
+        ufw allow "$OVPN_UDP_PORT/udp" 2>/dev/null || true
+        ufw allow "$OVPN_SSL_PORT/tcp" 2>/dev/null || true
+    fi
     # 5. Jalankan server OpenVPN (template systemd).
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable openvpn-server@ws-ssl 2>/dev/null || true
@@ -4542,7 +4550,9 @@ write_haproxy_conf() {
     # Pola deteksi protokol (SSH mentah vs HTTP/WebSocket) mengikuti cara
     # WibuTunnel: inspect payload pertama koneksi.
     # - Port 80 (TCP): payload "SSH-" -> OpenSSH 22; path Xray WS -> hub;
-    #   sisanya -> Nginx internal (SSH-WS root//ssh-ws, /vps-manager.sh, root).
+    #   path "/" + Upgrade: websocket -> ws-epro (SSH-WS tanpa path, ala
+    #   ROODYZAIN — supaya payload HTTP Custom "PATCH /" connect ke SSH);
+    #   sisanya -> Nginx internal (SSH-WS /ssh-ws, /vps-manager.sh, root).
     # - Port 443 + 9444 (TCP, terminasi TLS): setelah dekripsi, "SSH-" ->
     #   OpenSSH 22; ALPN h2 (gRPC) atau path Xray -> hub; sisanya -> Nginx.
     # - Hub (127.0.0.1:8444, HTTP): route WS + gRPC ke inbound Xray.
@@ -4585,9 +4595,14 @@ frontend port80
     tcp-request content accept if HTTP
     acl is_raw_ssh req.payload(0,4) -m str SSH-
     acl is_sshws path_beg /ssh-ws
+    acl is_ssh_ws_root path /
+    acl is_ws_upgrade hdr(Upgrade) -i websocket
     acl is_xray path_beg /vmess /vless /trojan /ss
     acl is_xray path_beg %2Fvmess %2Fvless %2Ftrojan %2Fss
     use_backend ssh_raw if is_raw_ssh
+    # SSH-WS tanpa path (ala ROODYZAIN): "PATCH /" + Upgrade: websocket
+    # langsung ke ws-epro, sebelum aturan lain.
+    use_backend ws-epro if is_ssh_ws_root is_ws_upgrade
     use_backend nginx_internal if is_sshws
     use_backend bk_hub if is_xray
     default_backend nginx_internal
@@ -4606,9 +4621,14 @@ frontend port443
     acl is_raw_ssh req.payload(0,4) -m str SSH-
     acl is_h2 ssl_fc_alpn -i h2
     acl is_sshws path_beg /ssh-ws
+    acl is_ssh_ws_root path /
+    acl is_ws_upgrade hdr(Upgrade) -i websocket
     acl is_xray path_beg /vmess /vless /trojan /ss
     acl is_xray path_beg %2Fvmess %2Fvless %2Ftrojan %2Fss
     use_backend ssh_raw if is_raw_ssh
+    # SSH-WS tanpa path (ala ROODYZAIN): "PATCH /" + Upgrade: websocket
+    # langsung ke ws-epro, sebelum aturan lain.
+    use_backend ws-epro if is_ssh_ws_root is_ws_upgrade
     use_backend nginx_internal if is_sshws
     use_backend bk_hub if is_h2
     use_backend bk_hub if is_xray
