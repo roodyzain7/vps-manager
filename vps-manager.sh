@@ -3368,6 +3368,8 @@ create_ssh() {
     echo "CONFIG HTTP CUSTOM"
     echo "SSH WEBSOCKET : ${addr}:80@${name}:${password}"
     echo "SSH SSL       : ${addr}:443@${name}:${password}"
+    # SSH juga bisa lewat SlowDNS: cantumkan Nameserver + Public Key.
+    slowdns_client_block
     echo "----------------------------------------"
 }
 
