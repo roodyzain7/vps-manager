@@ -1329,31 +1329,6 @@ slowdns_client_block() {
     echo "Public Key : $pubkey"
 }
 
-slowdns_vless_block() {
-    # Blok VLESS via SlowDNS (siap copy-paste): Nameserver + DNS Server +
-    # Public Key + Type + link VLESS TCP (tanpa TLS, lewat tunnel).
-    # $1=proto $2=name $3=addr. Diam bila SlowDNS belum terpasang.
-    local proto="${1:-}" name="${2:-}" addr="${3:-}"
-    [[ "$proto" != "vless" ]] && return 0
-    local domain pubkey uuid vps_ip
-    domain=$(slowdns_domain)
-    [[ -z "$domain" ]] && return 0
-    [[ -f "$SLOWDNS_DIR/server.pub" ]] || return 0
-    pubkey=$(cat "$SLOWDNS_DIR/server.pub" 2>/dev/null)
-    [[ -z "$pubkey" ]] && return 0
-    uuid=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .uuid' "$STATE_FILE")
-    [[ -z "$uuid" || "$uuid" == "null" ]] && return 0
-    vps_ip=$(state_get '.install.ip // ""' 2>/dev/null)
-    echo
-    echo "VLESS VIA SLOWDNS"
-    echo "Nameserver : $domain"
-    echo "DNS Server : ${vps_ip:-$addr}"
-    echo "Public Key : $pubkey"
-    echo "Type       : NULL"
-    echo "Link       : vless://${uuid}@${addr}:443?encryption=none&security=none&type=tcp#${name}-slowdns"
-    echo "Link DNSTT : dnstt://${uuid}@${addr}:53?protocol=vless&domain=${domain}&dns=1.1.1.1%3A53&qtype=NULL&transport=udp&utls=none#${name}-DNSTT"
-}
-
 feat_install_slowdns() {
     # Menu install SlowDNS (Features 30).
     setup_slowdns || return 1
@@ -3619,8 +3594,9 @@ create_trial() {
     local until_epoch
     until_epoch=$(( $(date +%s) + minutes * 60 ))
     jq_state --arg p "$proto" --arg n "$name" --argjson until "$until_epoch" \
+        --argjson tmin "$minutes" \
         --arg today "$(today_iso)" \
-        '.accounts |= map(if .protocol==$p and .name==$n then .trial=true | .trial_until=$until | .expiry=$today else . end)' \
+        '.accounts |= map(if .protocol==$p and .name==$n then .trial=true | .trial_until=$until | .trial_minutes=$tmin | .expiry=$today else . end)' \
         || { error "Gagal menandai trial — akun ${name} jadi akun biasa 1 hari."; return 1; }
     echo
     # Baris konfirmasi trial harus tetap tampil (QUIET dimatikan sesaat —
@@ -3904,6 +3880,163 @@ trial_expiry_display() { # $1=proto $2=name $3=expiry-tanggal — datetime trial
     fi
 }
 
+indo_date() { # $1=YYYY-MM-DD -> "09 Des, 2026" (bulan Indonesia).
+    local d="$1" y m day
+    y="${d:0:4}"; m="${d:5:2}"; day="${d:8:2}"
+    local -a mon=(Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des)
+    local idx=$((10#$m - 1))
+    printf '%s %s, %s' "$day" "${mon[$idx]}" "$y"
+}
+
+vless_active_for() { # $1=name — "Aktif Selama": trial -> menit/jam, biasa -> hari.
+    local name="$1" exp created trial_min
+    exp=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .expiry' "$STATE_FILE")
+    created=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .created_at' "$STATE_FILE")
+    trial_min=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | (.trial_minutes // 0)' "$STATE_FILE")
+    if [[ "$trial_min" != "0" && -n "$trial_min" ]]; then
+        if (( trial_min >= 60 )); then
+            printf '%s Jam' "$((trial_min / 60))"
+        else
+            printf '%s Menit' "$trial_min"
+        fi
+        return 0
+    fi
+    local d1 d2 days
+    d1=$(date -d "$created" +%s 2>/dev/null || echo 0)
+    d2=$(date -d "$exp" +%s 2>/dev/null || echo 0)
+    days=$(( (d2 - d1) / 86400 ))
+    (( days < 1 )) && days=1
+    printf '%s Hari' "$days"
+}
+
+# -----------------------------------------------------------------------------
+# Tampilkan link/config — format ◇ (VLESS)
+# -----------------------------------------------------------------------------
+show_vless_diamond() {
+    # Output akun VLESS format ◇ (seperti contoh ROODYZAIN): tiap bagian
+    # dipisah ◇━━━◇, semua link (WS TLS/NO TLS, gRPC, HTTPUpgrade TLS/NO
+    # TLS, XHTTP TLS/NO TLS, SLOWDNS, DNSTT) + footer tanggal Indonesia.
+    # $1=name $2=addr $3=mode. Link utama (WS TLS / Reality) disalin
+    # diam-diam ke clipboard (OSC52) tanpa baris tambahan.
+    local name="${1:-}" addr="${2:-}" mode="${3:-}"
+    local uuid exp created exp_disp dur vless_path
+    uuid=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .uuid' "$STATE_FILE")
+    exp=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .expiry' "$STATE_FILE")
+    created=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .created_at' "$STATE_FILE")
+    exp_disp=$(trial_expiry_display "vless" "$name" "$exp")
+    dur=$(vless_active_for "$name")
+    vless_path=$(state_get '.install.ws_paths.vless // "/vless"')
+    local sep="◇━━━━━━━━━━━━━━━━━◇"
+    local link_ws link_nontls link_grpc link_hu link_hu_ntls link_xh link_xh_ntls link_reality
+    if [[ "$mode" == "reality" ]]; then
+        local pbk sid sni
+        pbk=$(state_get '.install.reality.public_key // ""')
+        sid=$(state_get '.install.reality.short_id // ""')
+        sni=$(state_get '.install.reality.sni // "www.microsoft.com"')
+        link_reality="vless://${uuid}@${addr}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#${name}"
+        echo "$sep"
+        echo "      XRAY/VLESS"
+        echo "$sep"
+        echo "Remarks     : ${name}"
+        echo "Domain      : ${addr}"
+        echo "Limit Quota : Unlimited"
+        echo "Port        : 443"
+        echo "id          : ${uuid}"
+        echo "Flow        : xtls-rprx-vision"
+        echo "Security    : reality"
+        echo "Network     : tcp"
+        echo "SNI         : ${sni}"
+        echo "$sep"
+        echo " VLESS REALITY"
+        echo "$sep"
+        echo "$link_reality"
+        osc52_copy "$link_reality" >/dev/null 2>&1 || true
+    else
+        link_ws="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=ws&host=${addr}&path=${vless_path}#${name}"
+        link_nontls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=ws&host=${addr}&path=${vless_path}#${name}"
+        link_grpc="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=grpc&serviceName=vless-grpc&mode=gun#${name}"
+        link_hu="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=httpupgrade&path=%2Fvless-httpupgrade#VLESS-HTTPUpgrade-${name}"
+        link_hu_ntls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=httpupgrade&path=%2Fvless-httpupgrade#VLESS-HTTPUpgrade-${name}"
+        link_xh="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=xhttp&mode=auto&path=%2Fvless-xhttp#VLESS-XHTTP-${name}"
+        link_xh_ntls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=xhttp&mode=auto&path=%2Fvless-xhttp#VLESS-XHTTP-${name}"
+        echo "$sep"
+        echo "      XRAY/VLESS"
+        echo "$sep"
+        echo "Remarks     : ${name}"
+        echo "Domain      : ${addr}"
+        echo "Limit Quota : Unlimited"
+        echo "Port TLS    : 443"
+        echo "Port NTLS   : 80"
+        echo "id          : ${uuid}"
+        echo "Security    : none"
+        echo "network     : ws"
+        echo "Path        : ${vless_path}"
+        echo "Name        : vless-grpc"
+        echo "$sep"
+        echo " VLESS WS TLS"
+        echo "$sep"
+        echo "$link_ws"
+        osc52_copy "$link_ws" >/dev/null 2>&1 || true
+        echo "$sep"
+        echo "VLESS WS NO TLS"
+        echo "$sep"
+        echo "$link_nontls"
+        echo "$sep"
+        echo " VLESS gRPC"
+        echo "$sep"
+        echo "$link_grpc"
+        echo "$sep"
+        echo " VLESS HTTPUpgrade TLS"
+        echo "$sep"
+        echo "$link_hu"
+        echo "$sep"
+        echo " VLESS HTTPUpgrade NO TLS"
+        echo "$sep"
+        echo "$link_hu_ntls"
+        echo "$sep"
+        echo " VLESS XHTTP TLS"
+        echo "$sep"
+        echo "$link_xh"
+        echo "$sep"
+        echo " VLESS XHTTP NO TLS"
+        echo "$sep"
+        echo "$link_xh_ntls"
+    fi
+    # SLOWDNS / DNSTT (bila terpasang).
+    local domain pubkey vps_ip
+    domain=$(slowdns_domain)
+    if [[ -n "$domain" && -f "$SLOWDNS_DIR/server.pub" ]]; then
+        pubkey=$(cat "$SLOWDNS_DIR/server.pub" 2>/dev/null)
+        vps_ip=$(state_get '.install.ip // ""' 2>/dev/null)
+        echo "$sep"
+        echo " SLOWDNS / DNSTT"
+        echo "$sep"
+        echo "Nameserver : $domain"
+        echo "Public Key : $pubkey"
+        echo "DNS Server : ${vps_ip:-$addr}"
+        echo "Port       : 53 (UDP)"
+        echo "Type       : NULL"
+        echo "$sep"
+        echo " VLESS SLOWDNS"
+        echo "$sep"
+        echo "vless://${uuid}@${addr}:443?encryption=none&security=none&type=tcp#${name}-slowdns"
+        echo "$sep"
+        echo " VLESS DNSTT"
+        echo "$sep"
+        echo "dnstt://${uuid}@${addr}:53?protocol=vless&domain=${domain}&dns=1.1.1.1%3A53&qtype=NULL&transport=udp&utls=none#${name}-DNSTT"
+    fi
+    echo "$sep"
+    echo "Aktif Selama   : ${dur}"
+    echo "Dibuat Pada    : $(indo_date "$created")"
+    # Berakhir Pada: tanggal expiry (trial -> datetime trial).
+    if [[ "$exp_disp" == *" "* ]]; then
+        echo "Berakhir Pada  : $(indo_date "${exp_disp:0:10}") ${exp_disp:11:5}"
+    else
+        echo "Berakhir Pada  : $(indo_date "$exp_disp")"
+    fi
+    echo "$sep"
+}
+
 # -----------------------------------------------------------------------------
 # Tampilkan link/config
 # -----------------------------------------------------------------------------
@@ -3935,7 +4068,7 @@ show_link() {
         addr=$(curl -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
     fi
 
-    local link="" link_nontls="" link_grpc="" link_hu="" link_xhttp=""
+    local link="" link_nontls="" link_grpc=""
     case "$proto" in
         ssh)
             local exp geo city isp exp_disp pass
@@ -3990,23 +4123,10 @@ show_link() {
             fi
             ;;
         vless)
-            local uuid transport flow pbk sid sni vless_path
-            uuid=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .uuid' "$STATE_FILE")
-            transport=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | (.transport // "ws")' "$STATE_FILE")
-            vless_path=$(state_get '.install.ws_paths.vless // "/vless"')
-            if [[ "$mode" == "reality" ]]; then
-                pbk=$(state_get '.install.reality.public_key // ""')
-                sid=$(state_get '.install.reality.short_id // ""')
-                sni=$(state_get '.install.reality.sni // "www.microsoft.com"')
-                link="vless://${uuid}@${addr}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#${name}"
-            else
-                # Satu akun berlaku semua transport — tampilkan semua link.
-                link="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=ws&host=${addr}&path=${vless_path}#${name}"
-                link_nontls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=ws&host=${addr}&path=${vless_path}#${name}-nontls"
-                link_grpc="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=grpc&serviceName=vless-grpc&sni=${addr}#${name}-grpc"
-                link_hu="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=httpupgrade&path=/vless-httpupgrade&host=${addr}#${name}-httpupgrade"
-                link_xhttp="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=xhttp&path=/vless-xhttp&mode=auto&host=${addr}#${name}-xhttp"
-            fi
+            # Format ◇ (semua link + SLOWDNS/DNSTT + footer) — lihat
+            # show_vless_diamond. Keluar di sini, lewati tampilan umum.
+            show_vless_diamond "$name" "$addr" "$mode"
+            return 0
             ;;
         trojan)
             local pw trojan_path
@@ -4094,24 +4214,6 @@ show_link() {
             echo "Path WS    : ${vmess_path}"
             echo "Serv.Name  : vmess-grpc"
             ;;
-        vless)
-            if [[ "$mode" == "reality" ]]; then
-                echo "Port       : 443"
-                echo "UUID       : ${uuid}"
-                echo "Flow       : xtls-rprx-vision"
-                echo "Security   : reality"
-                echo "Network    : tcp"
-                echo "SNI        : ${sni}"
-            else
-                echo "Port TLS   : 443"
-                echo "Port NTLS  : 80"
-                echo "UUID       : ${uuid}"
-                echo "Security   : tls"
-                echo "Network    : ws, grpc, httpupgrade, xhttp, slowdns"
-                echo "Path WS    : ${vless_path}"
-                echo "Serv.Name  : vless-grpc"
-            fi
-            ;;
         trojan)
             echo "Port TLS   : 443"
             echo "Port NTLS  : 80"
@@ -4133,9 +4235,7 @@ show_link() {
     esac
     echo "----------------------------------------"
     link_label_main="LINK ${proto_label} WS TLS"
-    if [[ "$proto" == "vless" ]] && [[ "$mode" == "reality" ]]; then
-        link_label_main="LINK VLESS REALITY"
-    elif [[ "$mode" != "domain" ]]; then
+    if [[ "$mode" != "domain" ]]; then
         link_label_main="LINK ${proto_label} WS"
     fi
     echo "${link_label_main}"
@@ -4153,21 +4253,10 @@ show_link() {
         echo "LINK ${proto_label} GRPC"
         echo "$link_grpc"
     fi
-    if [[ -n "$link_hu" ]]; then
-        echo
-        echo "LINK ${proto_label} HTTP UPGRADE"
-        echo "$link_hu"
-    fi
-    if [[ -n "$link_xhttp" ]]; then
-        echo
-        echo "LINK ${proto_label} XHTTP"
-        echo "$link_xhttp"
-    fi
-    # VLESS: blok khusus VLESS via SlowDNS (siap copy-paste).
-    # VMess/Trojan: Nameserver + Public Key saja.
-    if [[ "$proto" == "vless" ]]; then
-        slowdns_vless_block "$proto" "$name" "$addr"
-    elif [[ "$proto" == "vmess" || "$proto" == "trojan" ]]; then
+    # VMess/Trojan: cantumkan Nameserver + Public Key SlowDNS
+    # (bila terpasang) supaya akun langsung bisa dipakai mode SlowDNS.
+    # (VLESS punya render ◇ sendiri — lihat show_vless_diamond.)
+    if [[ "$proto" == "vmess" || "$proto" == "trojan" ]]; then
         slowdns_client_block
     fi
     echo "----------------------------------------"
