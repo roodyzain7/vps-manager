@@ -93,14 +93,16 @@ readonly DROPBEAR_URL_NEW="https://matt.ucc.asn.au/dropbear/releases/dropbear-20
 readonly DROPBEAR_BIN_DIR="/usr/local/sbin"
 # SlowDNS (DNS Tunnel) — server standalone baru (khusus HTTP Custom).
 # Binary dibundel di repo sebagai base64 (fodder/slowdns/), diunduh +
-# diverifikasi SHA-256 saat install. Forward langsung ke SSH 127.0.0.1:22
-# (TIDAK lagi pakai dnstt-server + sslh + inbound Xray — diganti 9 Des 2026).
+# diverifikasi SHA-256 saat install. Forward ke sslh 127.0.0.1:2222
+# (SSH 22 / VLESS TCP 10086) — VLESS ditambah lagi 9 Des 2026.
 # Domain tunnel: slow.<domain>.
 readonly SLOWDNS_DIR="/root/slowdns"
 readonly SLOWDNS_BIN="/root/slowdns/slowdns"
 readonly SLOWDNS_SHA256="4a455c89e219cc7d045beaf425f3870a023056bbe593aeb9be55f2f2948f98b7"
 readonly SLOWDNS_B64_BASE="https://raw.githubusercontent.com/roodyzain7/vps-manager/main/fodder/slowdns/slowdns.b64"
 readonly SLOWDNS_UDP_PORT=53
+readonly SLOWDNS_MUX_PORT=2222
+readonly SLOWDNS_XRAY_PORT=10086
 readonly OVPN_DIR="/etc/openvpn/server"
 readonly OVPN_WS_DIR="/opt/ws-ovpn"
 
@@ -592,6 +594,10 @@ build_xray_config() {
                streamSettings: {network: "xhttp", xhttpSettings: {path: "/trojan-xhttp", mode: "auto"}},
                sniffing: {enabled: true, destOverride: ["http", "tls"]},
                tag: "trojan-xhttp"},
+              {port: 10086, listen: "127.0.0.1", protocol: "vless",
+               settings: {clients: $vless, decryption: "none"},
+               streamSettings: {network: "tcp"},
+               tag: "vless-slowdns"},
               {port: 10085, listen: "127.0.0.1", protocol: "dokodemo-door",
                settings: {address: "127.0.0.1"},
                tag: "api"}
@@ -1100,7 +1106,8 @@ install_reality() {
 # Binary dibundel di repo sebagai base64 (fodder/slowdns/), diunduh +
 # diverifikasi SHA-256 saat install. TIDAK memakai file dari zip SLOWDNSWIBU.
 # Alur: klien SlowDNS -> DNS query *.slow.<domain> (UDP 53, slowdns)
-# -> SSH 127.0.0.1:22 langsung. Dukung TXT, NULL, ST, FT, RX, VX.
+# -> sslh 127.0.0.1:2222 -> SSH 127.0.0.1:22 atau Xray VLESS TCP 10086.
+# Dukung TXT, NULL, ST, FT, RX, VX.
 # Syarat: user tambah record DNS (A ns-slow -> IP VPS, NS slow ->
 # ns-slow.<domain>) di penyedia domain — lihat slowdns_info().
 slowdns_domain() {
@@ -1160,10 +1167,45 @@ slowdns_ensure_keys() {
     return 0
 }
 
+setup_sslh() {
+    # sslh multiplexer di 127.0.0.1:2222: SSH -> 127.0.0.1:22,
+    # protokol lain -> Xray VLESS TCP 127.0.0.1:10086.
+    # Matikan sslh lama dulu (bila ada) supaya port 2222 bebas.
+    systemctl stop sslh 2>/dev/null || true
+    pkill -x sslh 2>/dev/null || true
+    sleep 1
+    DEBIAN_FRONTEND=noninteractive apt-get install -y sslh 2>/dev/null \
+        || { warn "Install sslh gagal (apt) — coba manual: apt install sslh."; return 1; }
+    cat > /etc/systemd/system/sslh.service <<EOF
+[Unit]
+Description=SSLH protocol multiplexer (vps-manager, SlowDNS)
+After=network.target
+[Service]
+Type=simple
+ExecStart=/usr/sbin/sslh -f -p 127.0.0.1:$SLOWDNS_MUX_PORT --ssh=127.0.0.1:22 --anyprot=127.0.0.1:$SLOWDNS_XRAY_PORT
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable sslh 2>/dev/null || true
+    systemctl restart sslh 2>/dev/null || systemctl start sslh 2>/dev/null \
+        || { warn "sslh gagal start — cek: systemctl status sslh"; return 1; }
+    sleep 1
+    if port_tcp "$SLOWDNS_MUX_PORT"; then
+        info "sslh jalan (127.0.0.1:$SLOWDNS_MUX_PORT)."
+    else
+        warn "sslh tidak mendengarkan di $SLOWDNS_MUX_PORT — cek: systemctl status sslh"
+        return 1
+    fi
+    return 0
+}
+
 setup_slowdns() {
-    # Pasang SlowDNS standalone (binary baru): binary + kunci + service,
-    # forward langsung ke SSH 127.0.0.1:22. Domain tunnel: slow.<domain>.
-    # TIDAK lagi pakai dnstt-server (build Go) + sslh + inbound Xray.
+    # Pasang SlowDNS standalone (binary baru): binary + kunci + service +
+    # sslh + inbound Xray VLESS TCP 10086. Domain tunnel: slow.<domain>.
+    # Forward: SlowDNS -> sslh 127.0.0.1:2222 -> SSH 22 / VLESS 10086.
     local domain vps_ip
     domain=$(slowdns_domain)
     [[ -n "$domain" ]] || { error "Domain utama belum ada di state — install vps-manager dulu (mode Domain)."; return 1; }
@@ -1182,13 +1224,10 @@ setup_slowdns() {
     [[ -n "$bind_ip" ]] || bind_ip="0.0.0.0"
     iface=$(ip -o -4 address show to "$bind_ip/32" 2>/dev/null | awk '{print $2}' | head -1)
     [[ -n "$iface" ]] || iface="eth0"
-    # Matikan + nonaktifkan service lama (dnstt-server + sslh) bila ada,
+    # Matikan + nonaktifkan service lama (dnstt-server) bila ada,
     # supaya UDP 53 bebas dan tidak ada sisa service lama yang jalan.
     systemctl stop dnstt-server 2>/dev/null || true
     systemctl disable dnstt-server 2>/dev/null || true
-    systemctl stop sslh 2>/dev/null || true
-    systemctl disable sslh 2>/dev/null || true
-    pkill -x sslh 2>/dev/null || true
     slowdns_install_binary || return 1
     slowdns_ensure_keys || return 1
     # Config (format sama seperti install.sh paket SlowDNS).
@@ -1197,14 +1236,14 @@ SLOWDNS_BINARY="slowdns"
 SLOWDNS_UDP_ADDR="$bind_ip:$SLOWDNS_UDP_PORT"
 SLOWDNS_PRIVKEY_FILE="$SLOWDNS_DIR/server.key"
 SLOWDNS_DOMAIN="$domain"
-SLOWDNS_UPSTREAM_ADDR="127.0.0.1:22"
+SLOWDNS_UPSTREAM_ADDR="127.0.0.1:$SLOWDNS_MUX_PORT"
 SLOWDNS_EXTRA_ARGS=""
 SLOWDNS_DIRECT_IPV4=""
 SLOWDNS_DIRECT_INTERFACE=""
 SLOWDNS_DIRECT_BINDINGS="$bind_ip,$iface"
 EOF
     chmod 600 "$SLOWDNS_DIR/slowdns.env" 2>/dev/null || true
-    # Service slowdns: UDP <IP lokal>:53, forward ke SSH 127.0.0.1:22.
+    # Service slowdns: UDP <IP lokal>:53, forward ke sslh 127.0.0.1:2222.
     # NOTRACK iptables di ExecStartPre/ExecStopPost (cek dulu pakai -C
     # supaya tidak dobel tiap restart) — seperti install.sh paket SlowDNS.
     cat > /etc/systemd/system/slowdns.service <<EOF
@@ -1230,6 +1269,10 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable slowdns 2>/dev/null || true
+    setup_sslh || return 1
+    # Rebuild config Xray (menambah inbound vless-slowdns 10086).
+    build_xray_config || return 1
+    systemctl restart xray 2>/dev/null || systemctl start xray 2>/dev/null || true
     systemctl restart slowdns 2>/dev/null || systemctl start slowdns 2>/dev/null \
         || { warn "slowdns gagal start — cek: systemctl status slowdns (port 53 mungkin dipakai layanan lain)."; return 1; }
     sleep 1
@@ -1244,6 +1287,7 @@ EOF
 }
 
 chk_slowdns() { svc_active slowdns && port_udp "$SLOWDNS_UDP_PORT"; }
+chk_sslh() { svc_active sslh && port_tcp "$SLOWDNS_MUX_PORT"; }
 
 slowdns_info() {
     # Tampilkan info SlowDNS: domain, pubkey, record DNS yang harus ditambah.
@@ -1261,7 +1305,7 @@ slowdns_info() {
     echo "  NS  slow     -> ns-slow.${domain#slow.}"
     echo ""
     echo "Klien: aplikasi SlowDNS / HTTP Custom (mode SlowDNS) dengan"
-    echo "Nameserver: $domain, Public Key di atas, akun SSH biasa."
+    echo "Nameserver: $domain, Public Key di atas, akun SSH/VLESS biasa."
     echo "Catatan: port UDP 53 harus terbuka di firewall VPS."
 }
 
@@ -5006,6 +5050,7 @@ feat_running_service() {
     svc_line "BadVPN 7300" chk_badvpn7300
     svc_line "Dropbear $(dropbear_current_version)" chk_dropbear
     svc_line "SlowDNS" chk_slowdns
+    svc_line "SSLH" chk_sslh
     svc_line "Haproxy" chk_haproxy
     svc_line "Crons" chk_crons
     svc_line "Nginx Webserver" chk_nginx

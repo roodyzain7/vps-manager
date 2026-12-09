@@ -8,8 +8,8 @@ web. Untuk administrasi server sendiri (legal), bukan backdoor.
 > dibundel di repo sebagai base64 (`fodder/slowdns/slowdns.b64.part00-01`,
 > SHA-256 `4a455c89…`). Fungsi `setup_slowdns` mengunduh kedua bagian dari
 > GitHub raw, merangkai, memverifikasi checksum, lalu memasang service
-> `slowdns` (UDP 53 → SSH 127.0.0.1:22). Tidak lagi build dnstt-server
-> dari source + sslh + inbound Xray (diganti 9 Des 2026).
+> `slowdns` (UDP 53 → sslh 127.0.0.1:2222 → SSH 22 / VLESS TCP 10086).
+> Tidak lagi build dnstt-server dari source (diganti 9 Des 2026).
 
 ## Ringkas
 
@@ -421,12 +421,13 @@ OTHER
                                 "Dropbear 2019.78".)
  30.) Install SlowDNS     (DNS Tunnel: server standalone baru di UDP
                                 53, bind IP lokal (domain
-                                slow.<domain>) -> SSH 127.0.0.1:22
-                                langsung. Binary dibundel di repo
+                                slow.<domain>) -> sslh 127.0.0.1:2222
+                                -> SSH 127.0.0.1:22 atau Xray VLESS TCP
+                                127.0.0.1:10086. Binary dibundel di repo
                                 (fodder/slowdns/, base64, verifikasi
                                 SHA-256) — TIDAK lagi build dnstt-server
-                                dari source + sslh + inbound Xray
-                                (diganti 9 Des 2026).
+                                dari source (diganti 9 Des 2026; VLESS
+                                ditambah lagi 9 Des 2026).
                                 Kunci di /root/slowdns/server.key+pub.
                                 WAJIB tambah record DNS: A ns-slow ->
                                 IP VPS, NS slow -> ns-slow.<domain>.
