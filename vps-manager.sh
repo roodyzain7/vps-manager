@@ -591,10 +591,6 @@ build_xray_config() {
                streamSettings: {network: "xhttp", xhttpSettings: {path: "/trojan-xhttp", mode: "auto"}},
                sniffing: {enabled: true, destOverride: ["http", "tls"]},
                tag: "trojan-xhttp"},
-              {port: 10086, listen: "127.0.0.1", protocol: "vless",
-               settings: {clients: $vless, decryption: "none"},
-               streamSettings: {network: "tcp"},
-               tag: "vless-slowdns"},
               {port: 10085, listen: "127.0.0.1", protocol: "dokodemo-door",
                settings: {address: "127.0.0.1"},
                tag: "api"}
@@ -1233,7 +1229,8 @@ EOF
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable dnstt-server 2>/dev/null || true
     setup_sslh || return 1
-    # Rebuild config Xray (menambah inbound vless-slowdns 10086).
+    # Rebuild config Xray (inbound vless-slowdns 10086 DIHAPUS 9 Des 2026 —
+    # SlowDNS kini server standalone, bukan DNSTT Xray).
     build_xray_config || return 1
     systemctl restart xray 2>/dev/null || systemctl start xray 2>/dev/null || true
     systemctl restart dnstt-server 2>/dev/null || systemctl start dnstt-server 2>/dev/null \
