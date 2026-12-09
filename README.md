@@ -238,7 +238,10 @@ root tetap 200 OK di kedua port.
 **Penting:** akun SSH memakai shell `/usr/sbin/nologin`, jadi script
 mendaftarkan `/usr/sbin/nologin` (dan `/bin/false`) ke `/etc/shells`
 supaya Dropbear menerima login. Tanpa ini Dropbear menolak dengan
-"Wrong username or password" walau password benar.
+"Wrong username or password" walau password benar. Script juga memasang
+banner Dropbear ala ROODYZAIN (HTML berwarna: judul hijau, larangan,
+dan ucapan selamat datang — tampil rapi di NetMod) dan mengaktifkannya
+lewat `DROPBEAR_BANNER` di `/etc/default/dropbear`.
 
 ### UDPGW (badvpn-udpgw)
 

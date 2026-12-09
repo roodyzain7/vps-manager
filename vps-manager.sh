@@ -1991,6 +1991,31 @@ ws_stunnel_setup() {
     # Akun VPN memakai /usr/sbin/nologin, jadi daftarkan di sini.
     grep -qx "/usr/sbin/nologin" /etc/shells 2>/dev/null || echo "/usr/sbin/nologin" >> /etc/shells
     grep -qx "/bin/false" /etc/shells 2>/dev/null || echo "/bin/false" >> /etc/shells
+    # Banner Dropbear ala ROODYZAIN (HTML berwarna, tampil rapi di NetMod).
+    mkdir -p /etc/dropbear
+    cat > /etc/dropbear/banner <<'BANNEREOF'
+<p style="text-align:center; line-height:0.9; margin:0; padding:0;">
+<font color='#00ff36'><b>R O O D Y Z A I N</b></font><br>
+<font color='#5539fb'>===============================</font><br>
+<font color='#aa1df8'>GUNAKAN DENGAN BIJAK</font><br>
+<font color='#5539fb'>===============================</font><br>
+<font color='#0056ff'>NO DDOS</font><br>
+<font color='#0080bf'>NO HACKING</font><br>
+<font color='#00ab80'>NO TORRENT</font><br>
+<font color='#00d540'>NO PORN</font><br>
+<font color='#ff0000'>MELANGGAR = BANNED PERMANENT</font><br>
+<font color='#55aa75'>===============================</font><br>
+<font color='#ffffff'>Selamat datang di server ROODYZAIN.</font><br>
+<font color='#ffffff'>Akses ini hanya untuk pengguna yang berhak.</font><br>
+<font color='#ffffff'>Segala aktivitas tercatat dan dapat ditindak.</font><br>
+<font color='#ffffff'>Gunakan internet dengan bijak.</font><br>
+<font color='#0000ff'>===============================</font>
+</p>
+BANNEREOF
+    if [ -f /etc/default/dropbear ]; then
+        sed -i 's|^DROPBEAR_BANNER=.*|DROPBEAR_BANNER="/etc/dropbear/banner"|' /etc/default/dropbear
+        systemctl restart dropbear 2>/dev/null || true
+    fi
     mkdir -p /etc/vps-manager
     cat > /usr/bin/ws-stunnel <<'WSEOF'
 #!/usr/bin/env python3
