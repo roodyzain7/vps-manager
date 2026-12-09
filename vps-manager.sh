@@ -6429,13 +6429,13 @@ _vm_traffic_kv() {
 show_menu() {
     _vm_set_width
     _vm_top
-    _vm_menu_row "01" "Install / Update" "08" "Perpanjang Akun"
-    _vm_menu_row "02" "Buat Akun SSH" "09" "Link Akun"
-    _vm_menu_row "03" "Buat Akun VMess" "10" "Uninstall Bersih"
-    _vm_menu_row "04" "Buat Akun VLESS" "11" "Bot Telegram"
-    _vm_menu_row "05" "Buat Akun Trojan" "12" "Features"
-    _vm_menu_row "06" "List Semua Akun" "13" "Buat Akun Shadowsocks"
-    _vm_menu_row "07" "Hapus Akun" "00" "Keluar"
+    _vm_menu_row "01" "Buat Akun SSH" "07" "Perpanjang Akun"
+    _vm_menu_row "02" "Buat Akun VMess" "08" "Link Akun"
+    _vm_menu_row "03" "Buat Akun VLESS" "09" "Uninstall Bersih"
+    _vm_menu_row "04" "Buat Akun Trojan" "10" "Bot Telegram"
+    _vm_menu_row "05" "List Semua Akun" "11" "Features"
+    _vm_menu_row "06" "Hapus Akun" "12" "Buat Akun Shadowsocks"
+    _vm_menu_row "00" "Keluar" "" ""
     _vm_bot
     echo
 }
@@ -6449,20 +6449,23 @@ menu_loop() {
         # batal karena port dipakai) kembali ke menu, BUKAN keluar script.
         # Sebelum perbaikan ini, "return 1" dari do_install + set -e membuat
         # script langsung lompat ke prompt shell seperti yang dilaporkan user.
+        # Menu 1 (Install/Update) DIHAPUS dari menu atas permintaan pemilik
+        # (9 Des 2026) — install VPS baru tetap lewat command-line (main ->
+        # do_install), bukan dari menu, supaya tidak tertekan tanpa sengaja
+        # di VPS live (menu 1 bisa menghapus lokasi /panel/ di nginx).
         case "$pilih" in
-            1)  do_install || warn "Menu 1 tidak selesai — kembali ke menu." ;;
-            2)  submenu_create ssh "SSH" || warn "Buat akun SSH tidak selesai — kembali ke menu." ;;
-            3)  submenu_create vmess "VMess" || warn "Buat akun VMess tidak selesai — kembali ke menu." ;;
-            4)  submenu_create vless "VLESS" || warn "Buat akun VLESS tidak selesai — kembali ke menu." ;;
-            5)  submenu_create trojan "Trojan" || warn "Buat akun Trojan tidak selesai — kembali ke menu." ;;
-            6)  list_accounts || warn "List akun gagal — kembali ke menu." ;;
-            7)  delete_account || warn "Hapus akun tidak selesai — kembali ke menu." ;;
-            8)  renew_account || warn "Perpanjang tidak selesai — kembali ke menu." ;;
-            9)  show_link || warn "Tampilkan link gagal — kembali ke menu." ;;
-            10) do_uninstall || warn "Uninstall tidak selesai — kembali ke menu." ;;
-            11) submenu_bot || warn "Menu bot tidak selesai — kembali ke menu." ;;
-            12) submenu_features || warn "Menu features tidak selesai — kembali ke menu." ;;
-            13) submenu_create ss "Shadowsocks" || warn "Buat akun Shadowsocks tidak selesai — kembali ke menu." ;;
+            1)  submenu_create ssh "SSH" || warn "Buat akun SSH tidak selesai — kembali ke menu." ;;
+            2)  submenu_create vmess "VMess" || warn "Buat akun VMess tidak selesai — kembali ke menu." ;;
+            3)  submenu_create vless "VLESS" || warn "Buat akun VLESS tidak selesai — kembali ke menu." ;;
+            4)  submenu_create trojan "Trojan" || warn "Buat akun Trojan tidak selesai — kembali ke menu." ;;
+            5)  list_accounts || warn "List akun gagal — kembali ke menu." ;;
+            6)  delete_account || warn "Hapus akun tidak selesai — kembali ke menu." ;;
+            7)  renew_account || warn "Perpanjang tidak selesai — kembali ke menu." ;;
+            8)  show_link || warn "Tampilkan link gagal — kembali ke menu." ;;
+            9)  do_uninstall || warn "Uninstall tidak selesai — kembali ke menu." ;;
+            10) submenu_bot || warn "Menu bot tidak selesai — kembali ke menu." ;;
+            11) submenu_features || warn "Menu features tidak selesai — kembali ke menu." ;;
+            12) submenu_create ss "Shadowsocks" || warn "Buat akun Shadowsocks tidak selesai — kembali ke menu." ;;
             0)  echo "Sampai jumpa!"; exit 0 ;;
             *)  error "Pilihan tidak valid: ${pilih}" ;;
         esac

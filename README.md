@@ -121,15 +121,19 @@ jalankan `vps-manager` sekali.)
 └────────────────────────────────────────────────────────────────────────────┘
 
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  01.)  Install / Update                08.)  Perpanjang Akun               │
-│  02.)  Buat Akun SSH                   09.)  Link Akun                     │
-│  03.)  Buat Akun VMess                 10.)  Uninstall Bersih              │
-│  04.)  Buat Akun VLESS                 11.)  Bot Telegram                  │
-│  05.)  Buat Akun Trojan                12.)  Features                      │
-│  06.)  List Semua Akun                 13.)  Buat Akun Shadowsocks         │
-│  07.)  Hapus Akun                      00.)  Keluar                        │
+│  01.)  Buat Akun SSH                   07.)  Perpanjang Akun                │
+│  02.)  Buat Akun VMess                 08.)  Link Akun                      │
+│  03.)  Buat Akun VLESS                 09.)  Uninstall Bersih               │
+│  04.)  Buat Akun Trojan                10.)  Bot Telegram                   │
+│  05.)  List Semua Akun                 11.)  Features                       │
+│  06.)  Hapus Akun                      12.)  Buat Akun Shadowsocks          │
+│  00.)  Keluar                                                               │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
+
+Menu 1 (Install/Update) sengaja tidak ada di menu — install VPS baru tetap
+lewat command-line, bukan dari menu, supaya tidak tertekan tanpa sengaja di
+VPS live (install ulang bisa menghapus lokasi `/panel/` di nginx).
 
 Tampilan di atas adalah menu gaya kotak biru + banner merah (ala NexusDev):
 banner ROODYZAIN, info server (OS/CPU/RAM/DISK/CITY/ISP/IP/DOMAIN/UPTIME),
