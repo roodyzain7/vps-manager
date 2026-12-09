@@ -226,11 +226,28 @@ password tampil di setting itu sebagai `host:port@name:password`
 hanya root yang bisa baca). Akun SSH lama (dibuat sebelum password
 disimpan) tetap tampil sebagai `host:port@name` saja. Jalurnya sudah
 disiapkan script: HAProxy meneruskan handshake WebSocket di root `/`
-(tanpa path) **langsung** ke jembatan ws-epro (`127.0.0.1:10090`) →
-SSH port 22 — sama seperti di `/ssh-ws` — di port 80 maupun 443.
+(tanpa path) **langsung** ke jembatan ws-stunnel (`127.0.0.1:10015`) →
+Dropbear port 109 — sama seperti di `/ssh-ws` — di port 80 maupun 443.
+ws-stunnel (dari WibuTunnel, atas izin pemilik) membuang HTTP junk
+sebelum banner SSH, jadi payload HTTP Custom `PATCH /` langsung
+connect. ws-epro (`127.0.0.1:10090` → OpenSSH 22) tetap terpasang
+sebagai cadangan.
 (Nginx internal juga tetap meneruskan root `/` + WebSocket ke ws-epro
 sebagai cadangan.) HTTP biasa di
-root tetap 200 OK di kedua port. **SSH mentah kini juga jalan di
+root tetap 200 OK di kedua port.
+**Penting:** akun SSH memakai shell `/usr/sbin/nologin`, jadi script
+mendaftarkan `/usr/sbin/nologin` (dan `/bin/false`) ke `/etc/shells`
+supaya Dropbear menerima login. Tanpa ini Dropbear menolak dengan
+"Wrong username or password" walau password benar.
+
+### UDPGW (badvpn-udpgw)
+
+Gateway UDP untuk sesi SSH (game, DNS, QUIC): badvpn-udpgw di port
+**7100, 7200, 7300, 7400, 7500, 7600** → SSH. Dibangun dari sumber
+resmi `ambrop72/badvpn` (hanya target udpgw) saat install, dikelola
+perintah `udpgw` (`status` / `install` / `start` / `stop` / `restart`).
+Menggantikan forwarder Python `udp-custom` lama (hanya 3 port) yang
+dimatikan saat badVPN aktif. **SSH mentah kini juga jalan di
 port 80 dan 443** (HAProxy mendeteksi `SSH-` dan meneruskan ke
 OpenSSH 22), jadi `ssh -p 80 user@domain` dan `ssh -p 443 user@domain`
 bisa dipakai dari terminal — tidak hanya port 22. Cek dengan

@@ -1980,6 +1980,608 @@ EOF
     return 0
 }
 
+ws_stunnel_setup() {
+    # Jembatan SSH-WS ws-stunnel (ala ROODYZAIN, dari WibuTunnel atas izin
+    # pemilik): HAProxy -> 127.0.0.1:10015 -> Dropbear 109. Kelebihan atas
+    # ws-epro: buang HTTP junk sebelum banner SSH (payload HTTP Custom
+    # "PATCH /" langsung connect), kirim 101 sederhana, dan catat IP klien.
+    # Dropbear sudah terpasang di VPS (port 109); tidak perlu diubah.
+    # ws-epro tetap terpasang sebagai cadangan (tidak dihapus).
+    # Dropbear menolak login bila shell akun tidak terdaftar di /etc/shells.
+    # Akun VPN memakai /usr/sbin/nologin, jadi daftarkan di sini.
+    grep -qx "/usr/sbin/nologin" /etc/shells 2>/dev/null || echo "/usr/sbin/nologin" >> /etc/shells
+    grep -qx "/bin/false" /etc/shells 2>/dev/null || echo "/bin/false" >> /etc/shells
+    mkdir -p /etc/vps-manager
+    cat > /usr/bin/ws-stunnel <<'WSEOF'
+#!/usr/bin/env python3
+import socket
+import threading
+import select
+import sys
+import os
+import time
+
+LISTENING_ADDR = '127.0.0.1'
+LISTENING_PORT = 10015
+BUFLEN = 4096 * 4
+TIMEOUT = 300
+DEFAULT_HOST = ('127.0.0.1', 109)
+DEFAULT_RESPONSE = b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n'
+RESPONSE_FILE = '/etc/vps-manager/ws-response'
+# Peta "port lokal ke dropbear -> IP klien" untuk sesi SSH lewat WS
+# ASLI untuk sesi SSH lewat WS (jalur 443). Tanpa ini, ss hanya melihat
+# 127.0.0.1 dan IP klien hilang di hop ws-stunnel.
+CLIENT_IP_FILE = '/etc/vps-manager/ws_client_ip.log'
+CLIENT_IP_KEEP = 500          # jumlah baris terakhir yang disimpan
+PROXY_V2_SIG = b'\r\n\r\n\x00\r\nQUIT\n'
+
+
+def proxy_v2_addr(hdr):
+    """Alamat klien dari header PROXY protocol v2 (TCP atas IPv4/IPv6)."""
+    try:
+        fam = hdr[13]
+        body = hdr[16:16 + int.from_bytes(hdr[14:16], 'big')]
+        if fam == 0x11 and len(body) >= 12:      # AF_INET + STREAM
+            return '.'.join(str(b) for b in body[:4])
+        if fam == 0x21 and len(body) >= 36:      # AF_INET6 + STREAM
+            return socket.inet_ntop(socket.AF_INET6, body[:16])
+    except Exception:
+        pass
+    return None
+
+
+def client_ip_from(req, peer_ip):
+    """IP klien: CF-Connecting-IP > X-Forwarded-For (entri pertama) > PROXY/peer."""
+    ip = ''
+    try:
+        head = req.split(b'\r\n\r\n', 1)[0].decode('latin-1', 'ignore')
+    except Exception:
+        head = ''
+    for line in head.split('\r\n'):
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        k = k.strip().lower()
+        if k == 'cf-connecting-ip':
+            ip = v.strip()
+            break
+        if k == 'x-forwarded-for' and not ip:
+            ip = v.split(',')[0].strip()
+    return ip or peer_ip
+
+
+def record_client_ip(local_port, ip):
+    try:
+        os.makedirs(os.path.dirname(CLIENT_IP_FILE), exist_ok=True)
+        with open(CLIENT_IP_FILE, 'a') as f:
+            f.write('%d %s %d\n' % (local_port, ip, int(time.time())))
+        # rapikan: simpan CLIENT_IP_KEEP baris terakhir saja
+        with open(CLIENT_IP_FILE) as f:
+            lines = f.readlines()[-CLIENT_IP_KEEP:]
+        with open(CLIENT_IP_FILE, 'w') as f:
+            f.writelines(lines)
+    except Exception:
+        pass
+
+def get_response():
+    try:
+        with open(RESPONSE_FILE, 'rb') as f:
+            data = f.read()
+            if data.strip():
+                data = data.replace(b'\r\n', b'\n').replace(b'\n', b'\r\n')
+                if not data.endswith(b'\r\n\r\n'):
+                    data = data.rstrip(b'\r\n') + b'\r\n\r\n'
+                return data
+    except Exception:
+        pass
+    return DEFAULT_RESPONSE
+
+class ConnectionHandler(threading.Thread):
+    def __init__(self, client_sock):
+        super().__init__(daemon=True)
+        self.client = client_sock
+
+    def run(self):
+        target = None
+        try:
+            self.client.settimeout(10)
+
+            # 1) Header PROXY protocol v2 dari haproxy (bila ada). Header ini
+            #    membawa ALAMAT KLIEN ASLI: tanpa membacanya, peer di sini selalu
+            #    127.0.0.1 (haproxy) dan IP klien hilang di hop ini.
+            req = b''
+            while len(req) < 16:
+                chunk = self.client.recv(1024)
+                if not chunk:
+                    return
+                req += chunk
+            proxy_ip = None
+            if req.startswith(PROXY_V2_SIG):
+                plen = int.from_bytes(req[14:16], 'big')
+                while len(req) < 16 + plen:
+                    chunk = self.client.recv(1024)
+                    if not chunk:
+                        return
+                    req += chunk
+                proxy_ip = proxy_v2_addr(req)
+                req = req[16 + plen:]
+
+            # 2) Handshake HTTP/WebSocket dari klien
+            while b'\r\n\r\n' not in req and len(req) < 8192:
+                chunk = self.client.recv(1024)
+                if not chunk:
+                    break
+                req += chunk
+
+            if not req:
+                return
+
+            self.client.sendall(get_response())
+
+            target = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            target.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            self.client.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            target.connect(DEFAULT_HOST)
+
+            # Catat IP klien untuk sesi ini: dipetakan lewat port lokal soket
+            # yang dipakai menghubungi dropbear (itulah yang terlihat di `ss`
+            # sebagai peer port milik sesi dropbear).
+            try:
+                local_port = target.getsockname()[1]
+                peer = proxy_ip or self.client.getpeername()[0]
+                record_client_ip(local_port, client_ip_from(req, peer))
+            except Exception:
+                pass
+
+            self.forward_clean(self.client, target)
+        except Exception:
+            pass
+        finally:
+            try: self.client.close()
+            except Exception: pass
+            if target:
+                try: target.close()
+                except Exception: pass
+
+    def forward_clean(self, client, target):
+        client_ssh_started = False
+        client.setblocking(False)
+        target.setblocking(False)
+        sockets = [client, target]
+
+        while True:
+            r, _, _ = select.select(sockets, [], [], TIMEOUT)
+            if not r:
+                break
+            for s in r:
+                if s is target:
+                    try:
+                        data = target.recv(BUFLEN)
+                    except Exception:
+                        return
+                    if not data:
+                        return
+                    client.sendall(data)
+                else:
+                    try:
+                        data = client.recv(BUFLEN)
+                    except Exception:
+                        return
+                    if not data:
+                        return
+                    if not client_ssh_started:
+                        idx = data.find(b'SSH-')
+                        if idx != -1:
+                            client_ssh_started = True
+                            target.sendall(data[idx:])
+                        else:
+                            # Discard any HTTP junk / split payload before SSH handshake
+                            continue
+                    else:
+                        target.sendall(data)
+
+def main():
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((LISTENING_ADDR, LISTENING_PORT))
+    server.listen(100)
+    while True:
+        try:
+            client, _ = server.accept()
+            ConnectionHandler(client).start()
+        except Exception:
+            break
+
+if __name__ == '__main__':
+    main()
+WSEOF
+    chmod +x /usr/bin/ws-stunnel
+    python3 -m py_compile /usr/bin/ws-stunnel 2>/dev/null || warn "ws-stunnel gagal py_compile."
+    cat > /etc/systemd/system/ws-stunnel.service <<'EOF'
+[Unit]
+Description=SSH WebSocket tunnel (ws-stunnel)
+After=network.target
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /usr/bin/ws-stunnel
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable ws-stunnel >/dev/null 2>&1 || true
+    systemctl restart ws-stunnel 2>/dev/null || systemctl start ws-stunnel 2>/dev/null || true
+    sleep 1
+    if systemctl is-active --quiet ws-stunnel 2>/dev/null; then
+        info "ws-stunnel berjalan (127.0.0.1:10015 -> Dropbear 109)."
+    else
+        warn "ws-stunnel gagal start — SSH WS via ws-stunnel tidak jalan; ws-epro tetap jadi cadangan."
+    fi
+    return 0
+}
+
+setup_udpgw() {
+    # Gateway UDP badvpn-udpgw (ala ROODYZAIN): 6 port 7100-7600 -> SSH.
+    # Dibangun dari sumber resmi ambrop72/badvpn (hanya target udpgw).
+    # Menggantikan forwarder Python udp-custom (vps-udp.service) yang hanya
+    # 3 port — forwarder itu dihentikan supaya tidak berebut port.
+    # Build butuh beberapa menit; bila binary sudah ada, build dilewati.
+    local bin="/usr/sbin/badvpn-udpgw"
+    local src="/usr/local/src/badvpn-src"
+    local log="/var/log/vps-udpgw-build.log"
+    local ports="7100 7200 7300 7400 7500 7600"
+    # Tulis script manajemen /usr/bin/udpgw (status/install/start/stop).
+    cat > /usr/bin/udpgw <<'UDPEOF'
+#!/bin/bash
+# udpgw: kelola gateway UDP (badvpn-udpgw) untuk sesi SSH.
+# Gateway UDP dibutuhkan supaya klien SSH bisa memakai UDP (game, DNS,
+# QUIC); tanpa ini klien hanya bisa TCP.
+#
+# Pakai: udpgw            (status + menu singkat)
+#        udpgw status     (tampilkan status saja)
+#        udpgw install    (pasang badvpn-udpgw dari sumber resmi
+#                          ambrop72/badvpn, HANYA target udpgw;
+#                          bila binary sudah ada, build dilewati)
+#        udpgw start|stop|restart
+#                          (kelola service badvpn-udpgw@<port> bila
+#                          unitnya ada)
+#
+# Port badvpn-udpgw: 7100 7200 7300 7400 7500 7600.
+# Build dari sumber HANYA bila dipanggil eksplisit `install`; perintah
+# lain tidak pernah build. Bila build gagal, laporkan jelas dan keluar 1
+# TANPA merusak service yang sedang jalan.
+# Tidak ada Telegram/bot, tidak ada phone-home, tidak ada cek lisensi.
+
+RZ_XRAY_DIR="${RZ_XRAY_DIR:-/etc/xray}"
+RZ_SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+if [ -f "$RZ_SCRIPT_DIR/rzlib" ]; then
+    # shellcheck disable=SC1091
+    . "$RZ_SCRIPT_DIR/rzlib"
+elif [ -f /usr/bin/rzlib ]; then
+    # shellcheck disable=SC1091
+    . /usr/bin/rzlib
+fi
+
+if ! type rz_header >/dev/null 2>&1; then
+    rz_header() { printf '\n===== %s =====\n\n' "$1"; }
+    rz_footer() { printf '\n----------------------------------------\n'; }
+fi
+
+GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; RESET='\033[0m'
+
+UDPGW_BIN="${UDPGW_BIN:-/usr/sbin/badvpn-udpgw}"
+UDPGW_SRC="${UDPGW_SRC:-/usr/local/src/badvpn-src}"
+UDPGW_PORTS="${UDPGW_PORTS:-7100 7200 7300 7400 7500 7600}"
+UDPGW_NAME="badvpn-udpgw"
+UDPGW_LOG="${UDPGW_LOG:-/var/log/vps-udpgw-build.log}"
+SYSTEMD_DIR="${UDPGW_SYSTEMD_DIR:-/etc/systemd/system}"
+UNIT="${SYSTEMD_DIR}/${UDPGW_NAME}@.service"
+
+have_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
+# Binary valid bila bisa dieksekusi dan kenal opsi --listen-addr.
+have_bin() {
+    [ -x "$UDPGW_BIN" ] || return 1
+    "$UDPGW_BIN" --help 2>&1 | grep -qi "listen-addr" || return 1
+    return 0
+}
+
+unit_body() {
+    cat <<UNITEOF
+[Unit]
+Description=badvpn-udpgw UDP gateway (port %i)
+Documentation=https://github.com/ambrop72/badvpn
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${UDPGW_BIN} --listen-addr 127.0.0.1:%i --max-clients 1000 --client-socket-sndbuf 0
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+}
+
+write_unit() {
+    install -d -m 0755 "$SYSTEMD_DIR" 2>/dev/null || return 1
+    local tmp
+    tmp="$(mktemp)"
+    unit_body > "$tmp"
+    if [ -f "$UNIT" ] && cmp -s "$tmp" "$UNIT"; then
+        rm -f "$tmp"
+        echo "Unit $UNIT sudah sesuai (tidak diubah)."
+    else
+        install -m 0644 "$tmp" "$UNIT" || { rm -f "$tmp"; return 1; }
+        rm -f "$tmp"
+        echo "Unit ditulis: $UNIT"
+    fi
+    have_systemd && systemctl daemon-reload >/dev/null 2>&1
+    return 0
+}
+
+active_ports() {
+    local p out=""
+    have_systemd || return 0
+    for p in $UDPGW_PORTS; do
+        if systemctl is-active --quiet "${UDPGW_NAME}@${p}.service" 2>/dev/null; then
+            out="$out $p"
+        fi
+    done
+    [ -n "$out" ] && printf '%s' "${out# }"
+    return 0
+}
+
+cmd_status() {
+    rz_header "UDP GATEWAY — STATUS"
+    if have_bin; then
+        echo -e "${GREEN}Binary badvpn-udpgw : ada ($UDPGW_BIN)${RESET}"
+    else
+        echo -e "${YELLOW}Binary badvpn-udpgw : belum ada ($UDPGW_BIN)${RESET}"
+    fi
+    if [ -f "$UNIT" ]; then
+        echo "Unit systemd         : ada ($UNIT)"
+    else
+        echo "Unit systemd         : belum ada"
+    fi
+    local act
+    act="$(active_ports)"
+    if [ -n "$act" ]; then
+        echo -e "${GREEN}Port udpgw aktif     : $act${RESET}"
+    else
+        echo "Port udpgw aktif     : tidak ada"
+    fi
+    echo "----------------------------------------"
+    echo "Hysteria2 (UDP 443):"
+    if have_systemd && systemctl is-active --quiet hysteria2 2>/dev/null; then
+        echo -e "  Service hysteria2  : ${GREEN}aktif${RESET}"
+    else
+        echo "  Service hysteria2  : tidak aktif / tidak ada"
+    fi
+    if command -v ss >/dev/null 2>&1 && ss -uln 2>/dev/null | grep -q ':443\b'; then
+        echo -e "  UDP 443            : ${GREEN}listen (Hysteria2)${RESET}"
+    else
+        echo "  UDP 443            : tidak listen"
+    fi
+    if have_systemd && systemctl is-active --quiet udp-custom 2>/dev/null; then
+        echo -e "  Service udp-custom : ${GREEN}aktif${RESET}"
+    else
+        echo "  Service udp-custom : tidak aktif / tidak ada"
+    fi
+    rz_footer
+    return 0
+}
+
+ensure_deps() {
+    local missing=""
+    for c in cmake make cc git; do
+        command -v "$c" >/dev/null 2>&1 || missing="$missing $c"
+    done
+    if [ -z "$missing" ]; then
+        echo "Dependency build sudah ada (cmake, make, cc, git)."
+        return 0
+    fi
+    echo "Memasang dependency build:$missing (log: $UDPGW_LOG)..."
+    export DEBIAN_FRONTEND=noninteractive
+    { apt-get update -y; apt-get install -y --no-install-recommends build-essential cmake git ca-certificates; } \
+        >>"$UDPGW_LOG" 2>&1
+    for c in cmake make cc; do
+        command -v "$c" >/dev/null 2>&1 || {
+            echo -e "${RED}Dependency build tidak lengkap ($c) — lihat $UDPGW_LOG.${RESET}"
+            return 1
+        }
+    done
+    echo "Dependency build siap."
+    return 0
+}
+
+fetch_src() {
+    if [ -f "${UDPGW_SRC}/CMakeLists.txt" ]; then
+        echo "Source badvpn sudah ada di $UDPGW_SRC."
+        return 0
+    fi
+    if [ -d "$UDPGW_SRC" ]; then
+        echo "Sisa source rusak, dibersihkan: $UDPGW_SRC"
+        rm -rf "$UDPGW_SRC"
+    fi
+    install -d -m 0755 "$(dirname "$UDPGW_SRC")"
+    echo "Mengunduh source badvpn (log: $UDPGW_LOG)..."
+    if command -v git >/dev/null 2>&1 \
+        && git clone --depth 1 https://github.com/ambrop72/badvpn "$UDPGW_SRC" >>"$UDPGW_LOG" 2>&1; then
+        echo "Source badvpn (git)."
+    elif curl -4 -fsSL --retry 3 --max-time 180 -o /tmp/badvpn-src.tar.gz \
+            "https://codeload.github.com/ambrop72/badvpn/tar.gz/refs/heads/master" >>"$UDPGW_LOG" 2>&1 \
+        && mkdir -p "$UDPGW_SRC" \
+        && tar xzf /tmp/badvpn-src.tar.gz -C "$UDPGW_SRC" --strip-components=1 >>"$UDPGW_LOG" 2>&1; then
+        echo "Source badvpn (tarball)."
+    else
+        echo -e "${RED}Gagal mengunduh source badvpn (git & tarball) — lihat $UDPGW_LOG.${RESET}"
+        return 1
+    fi
+    [ -f "${UDPGW_SRC}/CMakeLists.txt" ] || {
+        echo -e "${RED}Source badvpn tidak valid.${RESET}"
+        return 1
+    }
+    return 0
+}
+
+build_bin() {
+    if have_bin; then
+        echo "Binary $UDPGW_BIN sudah terpasang — build dilewati."
+        return 0
+    fi
+    ensure_deps || return 1
+    fetch_src || return 1
+    # Hanya bangun target udpgw (cepat, tanpa OpenSSL/systemd deps).
+    local flags="-DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1"
+    local mark="${UDPGW_SRC}/.rz_cfg"
+    if [ -d "${UDPGW_SRC}/build" ] && [ "$(cat "$mark" 2>/dev/null)" != "$flags" ]; then
+        rm -rf "${UDPGW_SRC}/build"
+    fi
+    printf '%s' "$flags" > "$mark"
+    echo "Meng-compile badvpn-udpgw (beberapa menit, log: $UDPGW_LOG)..."
+    if ( mkdir -p "${UDPGW_SRC}/build" && cd "${UDPGW_SRC}/build" \
+            && cmake .. $flags >>"$UDPGW_LOG" 2>&1 \
+            && make -j"$(nproc 2>/dev/null || echo 2)" badvpn-udpgw >>"$UDPGW_LOG" 2>&1 ); then
+        install -m 0755 "${UDPGW_SRC}/build/udpgw/badvpn-udpgw" "$UDPGW_BIN" \
+            && echo "badvpn-udpgw terpasang: $UDPGW_BIN"
+        rm -rf "${UDPGW_SRC}/build"
+        return 0
+    fi
+    echo -e "${RED}Build badvpn-udpgw GAGAL (lihat $UDPGW_LOG). Service yang sedang jalan tidak diubah.${RESET}"
+    return 1
+}
+
+start_ports() {
+    have_bin || { echo -e "${RED}Binary belum ada — jalankan 'udpgw install' dulu.${RESET}"; return 1; }
+    write_unit || { echo -e "${RED}Gagal menulis unit systemd.${RESET}"; return 1; }
+    if ! have_systemd; then
+        echo -e "${YELLOW}systemd tidak tersedia — unit ditulis tapi tidak dijalankan di sini.${RESET}"
+        return 1
+    fi
+    local p fail=0 started=""
+    for p in $UDPGW_PORTS; do
+        if systemctl enable --now "${UDPGW_NAME}@${p}.service" >/dev/null 2>&1; then
+            started="$started $p"
+        else
+            echo -e "${RED}Port $p gagal dihidupkan.${RESET}"
+            fail=$((fail + 1))
+        fi
+    done
+    [ -n "$started" ] && echo -e "${GREEN}udpgw aktif di 127.0.0.1:$started${RESET}"
+    return $(( fail > 0 ? 1 : 0 ))
+}
+
+manage_ports() {
+    local action="$1" p fail=0
+    if [ ! -f "$UNIT" ]; then
+        echo -e "${RED}Unit $UNIT belum ada — jalankan 'udpgw install' dulu.${RESET}"
+        return 1
+    fi
+    if ! have_systemd; then
+        echo -e "${RED}systemd tidak tersedia di sini.${RESET}"
+        return 1
+    fi
+    for p in $UDPGW_PORTS; do
+        case "$action" in
+            start)   systemctl enable --now "${UDPGW_NAME}@${p}.service" >/dev/null 2>&1 ;;
+            stop)    systemctl disable --now "${UDPGW_NAME}@${p}.service" >/dev/null 2>&1 ;;
+            restart) systemctl restart "${UDPGW_NAME}@${p}.service" >/dev/null 2>&1 ;;
+        esac
+        if [ $? -ne 0 ]; then
+            echo -e "${RED}Port $p: $action gagal.${RESET}"
+            fail=$((fail + 1))
+        fi
+    done
+    [ "$fail" -eq 0 ] && echo -e "${GREEN}udpgw $action selesai untuk port: $UDPGW_PORTS${RESET}"
+    return $(( fail > 0 ? 1 : 0 ))
+}
+
+cmd_install() {
+    [ "$(id -u)" = "0" ] || { echo -e "${RED}Install harus dijalankan sebagai root.${RESET}"; return 1; }
+    build_bin || return 1
+    start_ports
+}
+
+case "${1:-}" in
+    status)
+        cmd_status
+        ;;
+    install)
+        cmd_install
+        ;;
+    start|stop|restart)
+        manage_ports "$1"
+        ;;
+    ""|menu)
+        cmd_status
+        echo
+        echo "  [1] Status"
+        echo "  [2] Install badvpn-udpgw"
+        echo "  [3] Start udpgw"
+        echo "  [4] Stop udpgw"
+        echo "  [5] Restart udpgw"
+        echo "  [0] Kembali"
+        echo
+        read -r -p "Pilih [1-5/0]: " pil
+        case "$pil" in
+            1) cmd_status ;;
+            2) cmd_install ;;
+            3) manage_ports start ;;
+            4) manage_ports stop ;;
+            5) manage_ports restart ;;
+            0|x|X) exit 0 ;;
+            *) echo -e "${RED}Pilihan tidak valid.${RESET}"; exit 1 ;;
+        esac
+        ;;
+    *)
+        echo -e "${RED}Perintah tidak dikenal: $1 (pakai: status | install | start | stop | restart).${RESET}"
+        exit 2
+        ;;
+esac
+UDPEOF
+    chmod +x /usr/bin/udpgw
+    # Build binary bila belum ada.
+    if ! [ -x "$bin" ] || ! "$bin" --help 2>&1 | grep -qi "listen-addr"; then
+        info "Menginstall dependency build badVPN (cmake, make, git)..."
+        if ! command -v cmake >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+            apt-get update -y >/dev/null 2>&1 || true
+            apt-get install -y --no-install-recommends build-essential cmake git ca-certificates >/dev/null 2>&1 || warn "Gagal install dependency build — UDPGW tidak dipasang."
+        fi
+        if [ ! -d "$src/.git" ]; then
+            rm -rf "$src"
+            git clone --depth 1 https://github.com/ambrop72/badvpn "$src" >>"$log" 2>&1 || { warn "Gagal clone badvpn — UDPGW tidak dipasang."; return 1; }
+        fi
+        info "Meng-compile badvpn-udpgw (beberapa menit)..."
+        if ( mkdir -p "$src/build" && cd "$src/build" && cmake .. -DBUILD_NOTHING_BY_DEFAULT=1 -DBUILD_UDPGW=1 >>"$log" 2>&1 && make -j"$(nproc 2>/dev/null || echo 2)" badvpn-udpgw >>"$log" 2>&1 ); then
+            install -m 0755 "$src/build/udpgw/badvpn-udpgw" "$bin" && info "badvpn-udpgw terpasang: $bin"
+            rm -rf "$src/build"
+        else
+            warn "Build badvpn-udpgw GAGAL (lihat $log) — UDPGW tidak dipasang."
+            return 1
+        fi
+    else
+        info "Binary badvpn-udpgw sudah ada — build dilewati."
+    fi
+    # Unit systemd template (ditulis ulang oleh udpgw install bila perlu).
+    /usr/bin/udpgw install >/dev/null 2>&1 || warn "udpgw install gagal — cek /var/log/vps-udpgw-install.log"
+    # Matikan forwarder Python lama supaya tidak berebut port 7100-7300.
+    systemctl stop vps-udp.service 2>/dev/null || true
+    systemctl disable vps-udp.service 2>/dev/null || true
+    if systemctl is-active --quiet badvpn-udpgw@7100 2>/dev/null; then
+        info "UDPGW (badvpn) berjalan di port 7100-7600."
+    else
+        warn "UDPGW (badvpn) belum aktif — cek: udpgw status"
+    fi
+    return 0
+}
 
 # -----------------------------------------------------------------------------
 # OpenVPN WS-SSL (service "OpenVPN WS-SSL" di Running Service).
@@ -2548,6 +3150,11 @@ do_install() {
             systemctl start nginx 2>/dev/null || systemctl reload nginx
             # Jembatan SSH WS (wajib supaya /ssh-ws di port 80 & 443 benar-benar jalan).
             setup_ws_epro || true
+            # ws-stunnel (ala ROODYZAIN): jembatan SSH-WS utama — HAProxy
+            # meneruskan /ssh-ws dan path "/" + Upgrade ke sini.
+            ws_stunnel_setup || true
+            # UDPGW badvpn (ala ROODYZAIN): gateway UDP 7100-7600 -> SSH.
+            setup_udpgw || true
             # HAProxy ambil alih 80/443 (SSH mentah + WS sama-sama jalan).
             # Harus sesudah Nginx pindah ke port internal (write_nginx_conf di
             # atas) supaya 80/443 sudah bebas saat HAProxy bind.
@@ -4600,10 +5207,10 @@ frontend port80
     acl is_xray path_beg /vmess /vless /trojan /ss
     acl is_xray path_beg %2Fvmess %2Fvless %2Ftrojan %2Fss
     use_backend ssh_raw if is_raw_ssh
-    # SSH-WS tanpa path (ala ROODYZAIN): "PATCH /" + Upgrade: websocket
-    # langsung ke ws-epro, sebelum aturan lain.
-    use_backend ws-epro if is_ssh_ws_root is_ws_upgrade
-    use_backend nginx_internal if is_sshws
+    # SSH-WS via ws-stunnel (ala ROODYZAIN): "PATCH /" + Upgrade: websocket
+    # dan /ssh-ws langsung ke ws-stunnel, sebelum aturan lain.
+    use_backend ssh_ws_stunnel if is_ssh_ws_root is_ws_upgrade
+    use_backend ssh_ws_stunnel if is_sshws
     use_backend bk_hub if is_xray
     default_backend nginx_internal
 
@@ -4626,10 +5233,10 @@ frontend port443
     acl is_xray path_beg /vmess /vless /trojan /ss
     acl is_xray path_beg %2Fvmess %2Fvless %2Ftrojan %2Fss
     use_backend ssh_raw if is_raw_ssh
-    # SSH-WS tanpa path (ala ROODYZAIN): "PATCH /" + Upgrade: websocket
-    # langsung ke ws-epro, sebelum aturan lain.
-    use_backend ws-epro if is_ssh_ws_root is_ws_upgrade
-    use_backend nginx_internal if is_sshws
+    # SSH-WS via ws-stunnel (ala ROODYZAIN): "PATCH /" + Upgrade: websocket
+    # dan /ssh-ws langsung ke ws-stunnel, sebelum aturan lain.
+    use_backend ssh_ws_stunnel if is_ssh_ws_root is_ws_upgrade
+    use_backend ssh_ws_stunnel if is_sshws
     use_backend bk_hub if is_h2
     use_backend bk_hub if is_xray
     default_backend nginx_internal
@@ -4641,6 +5248,15 @@ backend ssh_raw
     mode tcp
     timeout server 30m
     server openssh 127.0.0.1:22 check inter 5s fall 3 rise 2
+
+# SSH-WS via ws-stunnel (ala ROODYZAIN): HAProxy -> 127.0.0.1:10015
+# -> Dropbear 109. Mode tcp; ws-stunnel membaca PROXY v2 bila ada, dan
+# tetap jalan tanpanya. ws-epro tetap terpasang sebagai cadangan.
+backend ssh_ws_stunnel
+    mode tcp
+    timeout server 30m
+    timeout tunnel 1h
+    server ws-stunnel 127.0.0.1:10015 check inter 5s fall 3 rise 2
 
 # Backend perantara ke hub (TCP murni — meneruskan byte mentah ke listen
 # hub_xray di 127.0.0.1:8444; hub yang mengurai HTTP/HTTP-2 dan route by path).
