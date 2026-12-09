@@ -1351,6 +1351,7 @@ slowdns_vless_block() {
     echo "Public Key : $pubkey"
     echo "Type       : NULL"
     echo "Link       : vless://${uuid}@${addr}:443?encryption=none&security=none&type=tcp#${name}-slowdns"
+    echo "Link DNSTT : dnstt://${uuid}@${addr}:53?protocol=vless&domain=${domain}&dns=1.1.1.1%3A53&qtype=NULL&transport=udp&utls=none#${name}-DNSTT"
 }
 
 feat_install_slowdns() {
