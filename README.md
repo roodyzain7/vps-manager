@@ -4,6 +4,13 @@ Script Bash lengkap untuk mengelola akun SSH, VMess, VLESS, dan Trojan di satu V
 Linux, memakai **Xray-core resmi**. Semua lewat menu terminal — tidak perlu panel
 web. Untuk administrasi server sendiri (legal), bukan backdoor.
 
+> **SlowDNS:** server SlowDNS standalone (binary baru, khusus HTTP Custom)
+> dibundel di repo sebagai base64 (`fodder/slowdns/slowdns.b64.part00-01`,
+> SHA-256 `4a455c89…`). Fungsi `setup_slowdns` mengunduh kedua bagian dari
+> GitHub raw, merangkai, memverifikasi checksum, lalu memasang service
+> `slowdns` (UDP 53 → SSH 127.0.0.1:22). Tidak lagi build dnstt-server
+> dari source + sslh + inbound Xray (diganti 9 Des 2026).
+
 ## Ringkas
 
 | Item | Keterangan |
