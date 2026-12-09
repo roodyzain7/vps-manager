@@ -1111,8 +1111,11 @@ install_reality() {
 # Syarat: user tambah record DNS (A ns-slow -> IP VPS, NS slow ->
 # ns-slow.<domain>) di penyedia domain — lihat slowdns_info().
 slowdns_domain() {
-    # Domain tunnel SlowDNS: slow.<domain utama>.
-    local d
+    # Domain tunnel SlowDNS: slow.<domain utama>, kecuali ada override
+    # di state (.install.slowdns_domain) — mis. slow-sg1.roodyzain.web.id.
+    local d custom
+    custom=$(state_get '.install.slowdns_domain // ""' 2>/dev/null)
+    if [[ -n "$custom" ]]; then echo "$custom"; return 0; fi
     d=$(state_get '.install.domain // ""' 2>/dev/null)
     if [[ -n "$d" ]]; then echo "slow.$d"; else echo ""; fi
 }
