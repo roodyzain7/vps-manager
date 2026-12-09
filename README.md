@@ -250,7 +250,22 @@ Gateway UDP untuk sesi SSH (game, DNS, QUIC): badvpn-udpgw di port
 resmi `ambrop72/badvpn` (hanya target udpgw) saat install, dikelola
 perintah `udpgw` (`status` / `install` / `start` / `stop` / `restart`).
 Menggantikan forwarder Python `udp-custom` lama (hanya 3 port) yang
-dimatikan saat badVPN aktif. **SSH mentah kini juga jalan di
+dimatikan saat badVPN aktif.
+
+### HTTP Upgrade & XHTTP (Xray)
+
+Transport tambahan untuk VLESS, VMess, dan Trojan (Xray 26.11.9 sudah
+mendukung keduanya, tidak perlu update Xray):
+
+| Transport | VLESS | VMess | Trojan |
+|---|---|---|---|
+| HTTP Upgrade | 10009 `/vless-httpupgrade` | 10011 `/vmess-httpupgrade` | 10013 `/trojan-httpupgrade` |
+| XHTTP (mode auto) | 10010 `/vless-xhttp` | 10012 `/vmess-xhttp` | 10014 `/trojan-xhttp` |
+
+Hub HAProxy (8444) merutekan keenam path ini ke backend-nya
+masing-masing (dicek SEBELUM aturan WS, karena `path_beg /vless`
+menelan `/vless-httpupgrade`). Akun yang dibuat otomatis terdaftar di
+keenam inbound ini juga (config dibangun dari state yang sama). **SSH mentah kini juga jalan di
 port 80 dan 443** (HAProxy mendeteksi `SSH-` dan meneruskan ke
 OpenSSH 22), jadi `ssh -p 80 user@domain` dan `ssh -p 443 user@domain`
 bisa dipakai dari terminal — tidak hanya port 22. Cek dengan

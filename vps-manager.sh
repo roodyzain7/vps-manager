@@ -555,6 +555,36 @@ build_xray_config() {
                settings: {clients: $ss},
                streamSettings: {network: "grpc", grpcSettings: {serviceName: "ss-grpc"}},
                tag: "ss-grpc"},
+              {port: 10009, listen: "127.0.0.1", protocol: "vless",
+               settings: {clients: $vless, decryption: "none"},
+               streamSettings: {network: "httpupgrade", httpupgradeSettings: {path: "/vless-httpupgrade"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "vless-httpupgrade"},
+              {port: 10010, listen: "127.0.0.1", protocol: "vless",
+               settings: {clients: $vless, decryption: "none"},
+               streamSettings: {network: "xhttp", xhttpSettings: {path: "/vless-xhttp", mode: "auto"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "vless-xhttp"},
+              {port: 10011, listen: "127.0.0.1", protocol: "vmess",
+               settings: {clients: $vmess},
+               streamSettings: {network: "httpupgrade", httpupgradeSettings: {path: "/vmess-httpupgrade"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "vmess-httpupgrade"},
+              {port: 10012, listen: "127.0.0.1", protocol: "vmess",
+               settings: {clients: $vmess},
+               streamSettings: {network: "xhttp", xhttpSettings: {path: "/vmess-xhttp", mode: "auto"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "vmess-xhttp"},
+              {port: 10013, listen: "127.0.0.1", protocol: "trojan",
+               settings: {clients: $trojan},
+               streamSettings: {network: "httpupgrade", httpupgradeSettings: {path: "/trojan-httpupgrade"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "trojan-httpupgrade"},
+              {port: 10014, listen: "127.0.0.1", protocol: "trojan",
+               settings: {clients: $trojan},
+               streamSettings: {network: "xhttp", xhttpSettings: {path: "/trojan-xhttp", mode: "auto"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "trojan-xhttp"},
               {port: 10086, listen: "127.0.0.1", protocol: "vless",
                settings: {clients: $vless, decryption: "none"},
                streamSettings: {network: "tcp"},
@@ -5295,6 +5325,14 @@ listen hub_xray
     bind 127.0.0.1:${HAPROXY_HUB_PORT}
     mode http
     option forwardfor
+    # HTTP Upgrade / XHTTP HARUS dicek SEBELUM WS (path_beg /vless dst
+    # menelan /vless-httpupgrade bila dicek duluan).
+    acl is_vmess_hu path_beg /vmess-httpupgrade
+    acl is_vless_hu path_beg /vless-httpupgrade
+    acl is_trojan_hu path_beg /trojan-httpupgrade
+    acl is_vmess_xhttp path_beg /vmess-xhttp
+    acl is_vless_xhttp path_beg /vless-xhttp
+    acl is_trojan_xhttp path_beg /trojan-xhttp
     acl is_vmess_ws path_beg /vmess
     acl is_vless_ws path_beg /vless
     acl is_trojan_ws path_beg /trojan
@@ -5303,6 +5341,12 @@ listen hub_xray
     acl is_vless_grpc path_beg /vless-grpc
     acl is_trojan_grpc path_beg /trojan-grpc
     acl is_ss_grpc path_beg /ss-grpc
+    use_backend xray_vmess_hu if is_vmess_hu
+    use_backend xray_vless_hu if is_vless_hu
+    use_backend xray_trojan_hu if is_trojan_hu
+    use_backend xray_vmess_xhttp if is_vmess_xhttp
+    use_backend xray_vless_xhttp if is_vless_xhttp
+    use_backend xray_trojan_xhttp if is_trojan_xhttp
     use_backend xray_vmess_grpc if is_vmess_grpc
     use_backend xray_vless_grpc if is_vless_grpc
     use_backend xray_trojan_grpc if is_trojan_grpc
@@ -5344,6 +5388,30 @@ backend xray_trojan_grpc
 backend xray_ss_grpc
     mode http
     server ss_grpc 127.0.0.1:10008 proto h2 check inter 5s fall 3 rise 2
+
+backend xray_vless_hu
+    mode http
+    server vless_hu 127.0.0.1:10009 check inter 5s fall 3 rise 2
+
+backend xray_vless_xhttp
+    mode http
+    server vless_xhttp 127.0.0.1:10010 check inter 5s fall 3 rise 2
+
+backend xray_vmess_hu
+    mode http
+    server vmess_hu 127.0.0.1:10011 check inter 5s fall 3 rise 2
+
+backend xray_vmess_xhttp
+    mode http
+    server vmess_xhttp 127.0.0.1:10012 check inter 5s fall 3 rise 2
+
+backend xray_trojan_hu
+    mode http
+    server trojan_hu 127.0.0.1:10013 check inter 5s fall 3 rise 2
+
+backend xray_trojan_xhttp
+    mode http
+    server trojan_xhttp 127.0.0.1:10014 check inter 5s fall 3 rise 2
 
 backend nginx_internal
     mode http
