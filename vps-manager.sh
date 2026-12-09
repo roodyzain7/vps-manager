@@ -1329,6 +1329,30 @@ slowdns_client_block() {
     echo "Public Key : $pubkey"
 }
 
+slowdns_vless_block() {
+    # Blok VLESS via SlowDNS (siap copy-paste): Nameserver + DNS Server +
+    # Public Key + Type + link VLESS TCP (tanpa TLS, lewat tunnel).
+    # $1=proto $2=name $3=addr. Diam bila SlowDNS belum terpasang.
+    local proto="${1:-}" name="${2:-}" addr="${3:-}"
+    [[ "$proto" != "vless" ]] && return 0
+    local domain pubkey uuid vps_ip
+    domain=$(slowdns_domain)
+    [[ -z "$domain" ]] && return 0
+    [[ -f "$SLOWDNS_DIR/server.pub" ]] || return 0
+    pubkey=$(cat "$SLOWDNS_DIR/server.pub" 2>/dev/null)
+    [[ -z "$pubkey" ]] && return 0
+    uuid=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .uuid' "$STATE_FILE")
+    [[ -z "$uuid" || "$uuid" == "null" ]] && return 0
+    vps_ip=$(state_get '.install.ip // ""' 2>/dev/null)
+    echo
+    echo "VLESS VIA SLOWDNS"
+    echo "Nameserver : $domain"
+    echo "DNS Server : ${vps_ip:-$addr}"
+    echo "Public Key : $pubkey"
+    echo "Type       : NULL"
+    echo "Link       : vless://${uuid}@${addr}:443?encryption=none&security=none&type=tcp#${name}-slowdns"
+}
+
 feat_install_slowdns() {
     # Menu install SlowDNS (Features 30).
     setup_slowdns || return 1
@@ -3447,7 +3471,10 @@ create_vmess() {
 }
 
 create_vless() {
-    # $1=name $2=days $3=transport(ws|tcp, default ikut mode) $4=limit_ip
+    # $1=name $2=days $3=transport(opsional, default ikut mode) $4=limit_ip
+    # TIDAK tanya transport lagi — satu akun VLESS berlaku untuk SEMUA
+    # transport (WS, gRPC, HTTP Upgrade, XHTTP, Reality/TCP, SlowDNS);
+    # show_link menampilkan semua link sekaligus.
     local QUIET=1
     local name="${1:-}" days="${2:-}" transport="${3:-}" limit_ip="${4:-}"
     local mode
@@ -3459,10 +3486,6 @@ create_vless() {
     valid_days "$days" || { error "Hari tidak valid: $days"; return 1; }
     if [[ -z "$transport" ]]; then
         if [[ "$mode" == "reality" ]]; then transport="tcp"; else transport="ws"; fi
-        if [[ -t 0 ]]; then
-        read -r -p "Transport [ws/tcp] (default: ${transport}): " -r ans || true
-        fi
-        [[ -n "${ans:-}" ]] && transport="$ans"
     fi
     [[ "$transport" != "ws" && "$transport" != "tcp" ]] && { error "Transport harus ws atau tcp."; return 1; }
     if [[ -z "$limit_ip" ]] && [[ -t 0 ]]; then
@@ -3911,7 +3934,7 @@ show_link() {
         addr=$(curl -fsSL --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')
     fi
 
-    local link="" link_nontls="" link_grpc=""
+    local link="" link_nontls="" link_grpc="" link_hu="" link_xhttp=""
     case "$proto" in
         ssh)
             local exp geo city isp exp_disp pass
@@ -3970,15 +3993,18 @@ show_link() {
             uuid=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | .uuid' "$STATE_FILE")
             transport=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="vless" and .name==$n) | (.transport // "ws")' "$STATE_FILE")
             vless_path=$(state_get '.install.ws_paths.vless // "/vless"')
-            if [[ "$transport" == "tcp" || "$mode" == "reality" ]]; then
+            if [[ "$mode" == "reality" ]]; then
                 pbk=$(state_get '.install.reality.public_key // ""')
                 sid=$(state_get '.install.reality.short_id // ""')
                 sni=$(state_get '.install.reality.sni // "www.microsoft.com"')
                 link="vless://${uuid}@${addr}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#${name}"
             else
+                # Satu akun berlaku semua transport — tampilkan semua link.
                 link="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=ws&host=${addr}&path=${vless_path}#${name}"
                 link_nontls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=ws&host=${addr}&path=${vless_path}#${name}-nontls"
                 link_grpc="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=grpc&serviceName=vless-grpc&sni=${addr}#${name}-grpc"
+                link_hu="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=httpupgrade&path=/vless-httpupgrade&host=${addr}#${name}-httpupgrade"
+                link_xhttp="vless://${uuid}@${addr}:443?encryption=none&security=tls&type=xhttp&path=/vless-xhttp&mode=auto&host=${addr}#${name}-xhttp"
             fi
             ;;
         trojan)
@@ -4068,7 +4094,7 @@ show_link() {
             echo "Serv.Name  : vmess-grpc"
             ;;
         vless)
-            if [[ "$transport" == "tcp" || "$mode" == "reality" ]]; then
+            if [[ "$mode" == "reality" ]]; then
                 echo "Port       : 443"
                 echo "UUID       : ${uuid}"
                 echo "Flow       : xtls-rprx-vision"
@@ -4080,7 +4106,7 @@ show_link() {
                 echo "Port NTLS  : 80"
                 echo "UUID       : ${uuid}"
                 echo "Security   : tls"
-                echo "Network    : ws, grpc"
+                echo "Network    : ws, grpc, httpupgrade, xhttp, slowdns"
                 echo "Path WS    : ${vless_path}"
                 echo "Serv.Name  : vless-grpc"
             fi
@@ -4106,7 +4132,7 @@ show_link() {
     esac
     echo "----------------------------------------"
     link_label_main="LINK ${proto_label} WS TLS"
-    if [[ "$proto" == "vless" ]] && { [[ "$transport" == "tcp" ]] || [[ "$mode" == "reality" ]]; }; then
+    if [[ "$proto" == "vless" ]] && [[ "$mode" == "reality" ]]; then
         link_label_main="LINK VLESS REALITY"
     elif [[ "$mode" != "domain" ]]; then
         link_label_main="LINK ${proto_label} WS"
@@ -4126,9 +4152,21 @@ show_link() {
         echo "LINK ${proto_label} GRPC"
         echo "$link_grpc"
     fi
-    # VMess/VLESS/Trojan: cantumkan Nameserver + Public Key SlowDNS
-    # (bila terpasang) supaya akun langsung bisa dipakai mode SlowDNS.
-    if [[ "$proto" == "vmess" || "$proto" == "vless" || "$proto" == "trojan" ]]; then
+    if [[ -n "$link_hu" ]]; then
+        echo
+        echo "LINK ${proto_label} HTTP UPGRADE"
+        echo "$link_hu"
+    fi
+    if [[ -n "$link_xhttp" ]]; then
+        echo
+        echo "LINK ${proto_label} XHTTP"
+        echo "$link_xhttp"
+    fi
+    # VLESS: blok khusus VLESS via SlowDNS (siap copy-paste).
+    # VMess/Trojan: Nameserver + Public Key saja.
+    if [[ "$proto" == "vless" ]]; then
+        slowdns_vless_block "$proto" "$name" "$addr"
+    elif [[ "$proto" == "vmess" || "$proto" == "trojan" ]]; then
         slowdns_client_block
     fi
     echo "----------------------------------------"
