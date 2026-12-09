@@ -84,42 +84,58 @@ Pintasan dibuat otomatis saat install; bila install dari versi lama, cukup
 jalankan `vps-manager` sekali.)
 
 ```
-============================================================
-   VPS MANAGER — SSH / VMess / VLESS / Trojan (Xray-core)
-============================================================
-  OS     : Ubuntu 24.04.5 LTS
-  RAM    : 512MB / 2048MB
-  SWAP   : 0MB / 2047MB
-  CITY   : Jakarta
-  ISP    : PT Deneva
-  IP     : 43.156.218.74
-  DOMAIN : vpn.domainkamu.com
-  UPTIME : 3 hours, 56 minutes
-------------------------------------------------------------
-  MONTH  : 1.17 TiB
-  RX     : 610.91 GiB
-  TX     : 582.84 GiB
-  DAY    : 137.00 GiB
-  RX     : 69.76 GiB
-  TX     : 67.24 GiB
-  TRAFFIC: 585.62 kbit/s
-------------------------------------------------------------
-  XRAY: ON | SSH-WS: ON | NGINX: ON | BOT: OFF | GOOD
-------------------------------------------------------------
-  Akun: 3 (aktif: 3, expired: 0) | Hampir expired (<=3 hari): 0
-============================================================
-  01) Install / Update         08) Perpanjang Akun
-  02) Buat Akun SSH            09) Link Akun
-  03) Buat Akun VMess          10) Uninstall Bersih
-  04) Buat Akun VLESS          11) Bot Telegram
-  05) Buat Akun Trojan         12) Features
-  06) List Semua Akun          13) Buat Akun Shadowsocks
-  07) Hapus Akun               00) Keluar
+┌────────────────────────────────────────────────────────────────────────────┐
+│                           ROODYZAIN (banner merah)                       │
+├────────────────────────────────────────────────────────────────────────────┤
+│  OS     : Ubuntu 24.04.5 LTS                                              │
+│  CPU    : [####----------------]  9%  2 core                              │
+│  RAM    : [###-----------------] 19%  378M/1.9G                           │
+│  DISK   : [##------------------] 10%  2.9G/28.9G                          │
+│  CITY   : Jakarta                                                          │
+│  ISP    : PT Deneva                                                        │
+│  IP     : 43.156.218.74                                                    │
+│  DOMAIN : vpn.domainkamu.com                                               │
+│  UPTIME : 5 jam, 2 menit                                                   │
+├────────────────────────────────────────────────────────────────────────────┤
+│  MONTH  : 1.17 TiB   [December]                                            │
+│  RX     : 610.91 GiB                                                       │
+│  TX     : 582.84 GiB                                                       │
+├────────────────────────────────────────────────────────────────────────────┤
+│  DAY    : 137.00 GiB   [Tuesday]                                           │
+│  RX     : 69.76 GiB                                                        │
+│  TX     : 67.24 GiB                                                        │
+│  TRAFFIC: 585.62 kbit/s                                                    │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│  XRAY      : ON       │ NGINX     : ON       │ SSH-WS     : ON             │
+│  DROPBEAR  : ON       │ HAPROXY   : ON       │ UDPGW      : ON             │
+│  SLOWDNS   : ON       │ STATUS    : OK       │ PANEL      : ON             │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│  Version     : vps-manager                                                 │
+│  Order By    : ROODYZAIN                                                   │
+│  Client Name : ROODYZAIN                                                   │
+│  Akun        : 3 (aktif: 3, expired: 0)                                    │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│  01.)  Install / Update                08.)  Perpanjang Akun               │
+│  02.)  Buat Akun SSH                   09.)  Link Akun                     │
+│  03.)  Buat Akun VMess                 10.)  Uninstall Bersih              │
+│  04.)  Buat Akun VLESS                 11.)  Bot Telegram                  │
+│  05.)  Buat Akun Trojan                12.)  Features                      │
+│  06.)  List Semua Akun                 13.)  Buat Akun Shadowsocks         │
+│  07.)  Hapus Akun                      00.)  Keluar                        │
+└────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Tampilan di atas adalah versi baru yang rapi seperti screenshot referensi:
-info server (OS/RAM/SWAP/CITY/ISP/IP/DOMAIN/UPTIME), traffic MONTH/DAY +
-kecepatan saat ini, baris status XRAY/SSH-WS/NGINX/BOT, dan menu 2 kolom.
+Tampilan di atas adalah menu gaya kotak biru + banner merah (ala NexusDev):
+banner ROODYZAIN, info server (OS/CPU/RAM/DISK/CITY/ISP/IP/DOMAIN/UPTIME),
+traffic MONTH/DAY + kecepatan saat ini, grid status service 3 kolom, kotak
+info, dan menu 2 kolom. Lebar kotak menyesuaikan lebar terminal (maks 78,
+min 56) supaya muat di HP.
 
 Kota/ISP diambil sekali dari ipinfo.io lalu disimpan di state (tidak
 menghambat menu berikutnya). Traffic MONTH/DAY dibaca dari `vnstat` bila

@@ -113,6 +113,12 @@ readonly C_MAGENTA='\033[1;35m'
 readonly C_BLUE='\033[0;34m'
 readonly C_BOLD='\033[1m'
 readonly C_BG_BLUE='\033[44m'
+# Palet tambahan untuk menu gaya kotak biru + banner merah (ala NexusDev).
+readonly C_LGREEN='\033[1;32m'
+readonly C_WHITE='\033[1;37m'
+readonly C_DIM='\033[0;90m'
+readonly C_ORANGE='\033[0;33m'
+readonly C_RED_BG='\033[41m'
 
 # -----------------------------------------------------------------------------
 # Log — selalu ke stdout DAN file log (timestamp Asia/Jakarta)
@@ -6143,6 +6149,184 @@ submenu_features() {
     done
 }
 
+# -----------------------------------------------------------------------------
+# Menu gaya kotak biru + banner merah (ala NexusDev).
+# Helper gambar kotak adaptasi dari menu ROODYZAIN (kode original yang sama
+# pemiliknya) — bukan salinan kode NexusDev. Lebar box adaptif terhadap
+# lebar terminal (maks 78, min 56) supaya muat di HP.
+# -----------------------------------------------------------------------------
+_vm_term_cols() {
+    local c rows cols i
+    for i in 1 2 3; do
+        read -r rows cols <<EOF
+$(stty size 2>/dev/null)
+EOF
+        case "$cols" in ''|*[!0-9]*) cols= ;; esac
+        if [ -n "$cols" ] && [ "$cols" -gt 0 ] 2>/dev/null; then printf '%s' "$cols"; return; fi
+        c=$(tput cols 2>/dev/null)
+        case "$c" in ''|*[!0-9]*) c= ;; esac
+        if [ -n "$c" ] && [ "$c" -gt 0 ] 2>/dev/null; then printf '%s' "$c"; return; fi
+        sleep 0.2
+    done
+    case "${COLUMNS:-}" in ''|*[!0-9]*) : ;; *) printf '%s' "$COLUMNS"; return ;; esac
+    printf '64'
+}
+_vm_set_width() {
+    local cols
+    cols=$(_vm_term_cols)
+    case "$cols" in ''|*[!0-9]*) cols=80 ;; esac
+    VM_BOX_W="$cols"
+    [ "$VM_BOX_W" -gt 78 ] && VM_BOX_W=78
+    [ "$VM_BOX_W" -lt 56 ] && VM_BOX_W=56
+    VM_BW=$((VM_BOX_W - 2))
+    VM_LINE=$(printf '─%.0s' $(seq 1 "$VM_BW"))
+}
+_vm_top() { printf '%b┌%s┐%b\n' "$C_BLUE" "$VM_LINE" "$C_RESET"; }
+_vm_bot() { printf '%b└%s┘%b\n' "$C_BLUE" "$VM_LINE" "$C_RESET"; }
+_vm_mid() { printf '%b├%s┤%b\n' "$C_BLUE" "$VM_LINE" "$C_RESET"; }
+_vm_div() { printf '%b├%s┤%b\n' "$C_DIM" "$VM_LINE" "$C_RESET"; }
+# Baris label : nilai. $1=label, $2=nilai, $3=warna nilai, $4=warna label.
+_vm_kv() {
+    local col="${3:-$C_WHITE}" lcol="${4:-$C_GREEN}" val="${2:0:$((VM_BW - 18))}"
+    printf '%b│  %b%-12s%b : %b%-*s%b %b│%b\n' \
+        "$C_BLUE" "$lcol" "$1" "$C_RESET" "$col" "$((VM_BW - 18))" "$val" "$C_RESET" "$C_BLUE" "$C_RESET"
+}
+# Banner atas: latar merah, teks hijau terang di tengah, bingkai biru.
+_vm_banner() {
+    local text="ROODYZAIN"
+    local pad=$(( (VM_BW - ${#text}) / 2 )) padr=$(( VM_BW - ${#text} - pad ))
+    printf '%b│%b' "$C_BLUE" "$C_RESET"
+    printf '%b' "$C_RED_BG"
+    printf '%*s' "$pad" ""
+    printf '%b%s' "$C_LGREEN" "$text"
+    printf '%b' "$C_RED_BG"
+    printf '%*s' "$padr" ""
+    printf '%b' "$C_RESET"
+    printf '%b│%b\n' "$C_BLUE" "$C_RESET"
+}
+# Baris progres: label : [####----]  9%  teks-kanan.
+_vm_bar() {
+    local pct="${2:-0}" extra="$3" filled empty i bar bar_len extra_w avail
+    case "$pct" in ''|*[!0-9]*) pct=0 ;; esac
+    [ "$pct" -gt 100 ] && pct=100
+    avail=$((VM_BW - 26)); [ "$avail" -lt 10 ] && avail=10
+    bar_len=$((avail * 2 / 5)); [ "$bar_len" -lt 8 ] && bar_len=8
+    extra_w=$((avail - bar_len))
+    filled=$(( pct * bar_len / 100 )); empty=$(( bar_len - filled ))
+    bar=""
+    for ((i = 0; i < filled; i++)); do bar="${bar}#"; done
+    for ((i = 0; i < empty; i++)); do bar="${bar}-"; done
+    extra="${extra:0:$extra_w}"
+    printf '%b│  %b%-12s%b : %b[%s]%b %b%3s%%%b %b%-*s%b %b│%b\n' \
+        "$C_BLUE" "$C_GREEN" "$1" "$C_RESET" "$C_LGREEN" "$bar" "$C_RESET" \
+        "$C_WHITE" "$pct" "$C_RESET" "$C_WHITE" "$extra_w" "$extra" "$C_RESET" "$C_BLUE" "$C_RESET"
+}
+# Satu sel grid: "LABEL : STATUS", lebar tampak tepat $4.
+_vm_cell() {
+    local col="${3:-$C_WHITE}" lab="$1" cw="$4" trail status_w label_w st
+    trail=0; [ "$cw" -ge 18 ] && trail=1
+    if [ "$cw" -ge 22 ]; then status_w=7
+    elif [ "$cw" -ge 17 ]; then status_w=4
+    else status_w=3; fi
+    label_w=$((cw - 3 - status_w - trail))
+    [ "$label_w" -lt 1 ] && label_w=1
+    lab="${lab:0:$label_w}"
+    st="${2:0:$status_w}"
+    printf '%b%-*s%b : %b%-*s%b' "$C_GREEN" "$label_w" "$lab" "$C_RESET" "$col" "$status_w" "$st" "$C_RESET"
+    [ "$trail" = "1" ] && printf ' '
+}
+# Satu baris grid 3 kolom. Warna status: ON/OK hijau, lainnya merah.
+_vm_grid_row() {
+    local c1 c2 c3 col1 col2 col3 pad sep sep_len avail cw0 rem
+    case "$2" in ON|OK) col1="$C_GREEN" ;; *) col1="$C_RED" ;; esac
+    case "$4" in ON|OK) col2="$C_GREEN" ;; *) col2="$C_RED" ;; esac
+    case "$6" in ON|OK) col3="$C_GREEN" ;; *) col3="$C_RED" ;; esac
+    if [ "$VM_BW" -ge 70 ]; then pad=2; sep=' │ '; sep_len=3
+    else pad=1; sep='│'; sep_len=1; fi
+    avail=$((VM_BW - 2*pad - 2*sep_len))
+    cw0=$((avail / 3)); rem=$((avail % 3))
+    c1="$(_vm_cell "$1" "$2" "$col1" "$cw0")"
+    c2="$(_vm_cell "$3" "$4" "$col2" "$cw0")"
+    c3="$(_vm_cell "$5" "$6" "$col3" "$cw0")"
+    printf '%b│%*s%s%b%s%s%b%s%s%b%*s│%b\n' \
+        "$C_BLUE" "$pad" "" "$c1" "$C_BLUE" "$sep" "$c2" "$C_BLUE" "$sep" "$c3" "$C_BLUE" "$((pad + rem))" "" "$C_RESET"
+}
+# Satu baris menu 2 kolom. $1=no kiri, $2=label kiri, $3=no kanan, $4=label kanan.
+_vm_menu_row() {
+    local n1="$1" l1="$2" n2="$3" l2="$4" lw rem lw2
+    lw=$(( (VM_BW - 20) / 2 )); rem=$(( (VM_BW - 20) % 2 )); lw2=$((lw + rem))
+    l1="${l1:0:$lw}"; l2="${l2:0:$lw2}"
+    if [ -n "$n2" ]; then
+        printf '%b│  %b%s.)%b  %b%-*s%b    %b%s.)%b  %b%-*s%b  %b│%b\n' \
+            "$C_BLUE" "$C_BLUE" "$n1" "$C_RESET" "$C_WHITE" "$lw" "$l1" "$C_RESET" \
+            "$C_BLUE" "$n2" "$C_RESET" "$C_WHITE" "$lw2" "$l2" "$C_RESET" "$C_BLUE" "$C_RESET"
+    else
+        printf '%b│  %b%s.)%b  %b%-*s%b%*s%b│%b\n' \
+            "$C_BLUE" "$C_BLUE" "$n1" "$C_RESET" "$C_WHITE" "$lw" "$l1" "$C_RESET" "$((VM_BW - 8 - lw))" "" "$C_BLUE" "$C_RESET"
+    fi
+}
+# Persen CPU (delta /proc/stat 0.5 detik).
+_vm_cpu_pct() {
+    local l1 l2
+    l1=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8, $5}' /proc/stat 2>/dev/null)
+    sleep 0.5
+    l2=$(awk '/^cpu /{print $2+$3+$4+$5+$6+$7+$8, $5}' /proc/stat 2>/dev/null)
+    awk -v a="$l1" -v b="$l2" 'BEGIN{
+        split(a, x); split(b, y);
+        t = y[1]-x[1]; i = y[2]-x[2];
+        if (t > 0) printf "%d", int(100*(t-i)/t + 0.5); else printf "0";
+    }'
+}
+# Format KB -> "378M" / "1.9G".
+_vm_fmt_kb() {
+    local kb="$1"
+    awk -v k="$kb" 'BEGIN{
+        if (k >= 1048576) printf "%.1fG", k/1048576;
+        else if (k >= 1024) printf "%.0fM", k/1024;
+        else printf "%dK", k;
+    }'
+}
+# Cetak "persen terpakai-manusia total-manusia" untuk RAM.
+_vm_mem_info() {
+    local total avail used pct
+    total=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
+    avail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null)
+    if [ -z "$total" ] || [ "$total" -le 0 ] 2>/dev/null; then echo "0 - -"; return; fi
+    used=$(( total - avail )); pct=$(( used * 100 / total ))
+    printf '%s %s %s\n' "$pct" "$(_vm_fmt_kb "$used")" "$(_vm_fmt_kb "$total")"
+}
+# Cetak "persen terpakai-manusia total-manusia" untuk partisi root.
+_vm_disk_info() {
+    local used total pct
+    set -- $(df -k / 2>/dev/null | awk 'NR==2{print $3, $2, $5}')
+    used="${1:-0}"; total="${2:-0}"; pct="${3:-0%}"
+    pct="${pct%\%}"
+    printf '%s %s %s\n' "$pct" "$(_vm_fmt_kb "$used")" "$(_vm_fmt_kb "$total")"
+}
+# Uptime "5 jam, 2 menit" (Indonesia).
+_vm_uptime_id() {
+    local u
+    u=$(uptime -p 2>/dev/null | sed 's/^up //')
+    if [ -z "$u" ]; then printf '%s' "-"; return; fi
+    printf '%s' "$u" | sed -e 's/ weeks\?/ minggu/g' -e 's/ days\?/ hari/g' \
+        -e 's/ hours\?/ jam/g' -e 's/ minutes\?/ menit/g' \
+        -e 's/ months\?/ bulan/g' -e 's/ years\?/ tahun/g'
+}
+# UDPGW ON bila salah satu port badvpn-udpgw listen (TCP).
+_vm_udpgw_on() {
+    local p
+    for p in 7100 7200 7300 7400 7500 7600; do
+        systemctl is-active --quiet "badvpn-udpgw@$p" 2>/dev/null || continue
+        ss -tln 2>/dev/null | awk -v port=":$p" 'NR>1 && $4 ~ port"$" {f=1} END{exit !f}' && return 0
+    done
+    return 1
+}
+# SLOWDNS ON bila xray aktif dan ada yang listen UDP 53.
+_vm_slowdns_on() {
+    systemctl is-active --quiet xray 2>/dev/null || return 1
+    ss -uln 2>/dev/null | awk 'NR>1 && $4 ~ /:53$/ {f=1} END{exit !f}'
+}
+
 show_header() {
     local mode domain xray_status total active expired expiring
     mode=$(state_get '.install.mode // ""')
@@ -6151,49 +6335,106 @@ show_header() {
     active=$(jq -r '[.accounts[] | select(.status=="active")] | length' "$STATE_FILE" 2>/dev/null || echo 0)
     expired=$(jq -r '[.accounts[] | select(.status=="expired")] | length' "$STATE_FILE" 2>/dev/null || echo 0)
     expiring=$(jq -r --arg today "$(today_iso)" --arg soon "$(date -d '+3 days' '+%F')" '[.accounts[] | select(.status=="active" and .expiry >= $today and .expiry <= $soon)] | length' "$STATE_FILE" 2>/dev/null || echo 0)
-    if systemctl is-active --quiet xray 2>/dev/null; then xray_status="${C_GREEN}ON${C_RESET}"; else xray_status="${C_RED}OFF${C_RESET}"; fi
-    local nginx_status ws_status bot_stat health
-    if systemctl is-active --quiet nginx 2>/dev/null; then nginx_status="${C_GREEN}ON${C_RESET}"; else nginx_status="${C_RED}OFF${C_RESET}"; fi
-    if systemctl is-active --quiet ws-epro 2>/dev/null; then ws_status="${C_GREEN}ON${C_RESET}"; else ws_status="${C_RED}OFF${C_RESET}"; fi
-    if [[ "$(bot_status)" == "ON" ]]; then bot_stat="${C_GREEN}ON${C_RESET}"; else bot_stat="${C_RED}OFF${C_RESET}"; fi
-    if [[ -z "$mode" ]]; then health="${C_YELLOW}BELUM INSTALL${C_RESET}";
-    elif systemctl is-active --quiet xray 2>/dev/null && systemctl is-active --quiet nginx 2>/dev/null && systemctl is-active --quiet ws-epro 2>/dev/null; then health="${C_GREEN}GOOD${C_RESET}";
-    else health="${C_YELLOW}PERIKSA${C_RESET}"; fi
-    local os_name ram_str swap_str up_str ip_pub city isp
+    local nginx_status ws_status drop_status hap_status udpgw_status slow_status stat_status panel_status
+    if systemctl is-active --quiet xray 2>/dev/null; then xray_status="ON"; else xray_status="OFF"; fi
+    if systemctl is-active --quiet nginx 2>/dev/null; then nginx_status="ON"; else nginx_status="OFF"; fi
+    if systemctl is-active --quiet ws-stunnel 2>/dev/null || systemctl is-active --quiet ws-epro 2>/dev/null; then ws_status="ON"; else ws_status="OFF"; fi
+    if systemctl is-active --quiet dropbear 2>/dev/null; then drop_status="ON"; else drop_status="OFF"; fi
+    if systemctl is-active --quiet haproxy 2>/dev/null; then hap_status="ON"; else hap_status="OFF"; fi
+    if _vm_udpgw_on; then udpgw_status="ON"; else udpgw_status="OFF"; fi
+    if _vm_slowdns_on; then slow_status="ON"; else slow_status="OFF"; fi
+    if [[ "$xray_status" == "ON" && "$nginx_status" == "ON" && "$hap_status" == "ON" && "$drop_status" == "ON" ]]; then stat_status="OK"; else stat_status="CEK"; fi
+    if systemctl is-active --quiet panel-ppob 2>/dev/null; then panel_status="ON"; else panel_status="OFF"; fi
+    local os_name up_str ip_pub city isp
     os_name=$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
-    ram_str=$(free -m 2>/dev/null | awk '/^Mem:/ {printf "%dMB / %dMB", $3, $2}')
-    swap_str=$(free -m 2>/dev/null | awk '/^Swap:/ {printf "%dMB / %dMB", $3, $2}')
-    up_str=$(uptime_str)
+    up_str=$(_vm_uptime_id)
     ip_pub=$(cached_public_ip)
     IFS='|' read -r city isp <<< "$(server_geo)"
+    local cpu_pct mem ram_used ram_total disk_pct disk_used disk_total
+    cpu_pct=$(_vm_cpu_pct)
+    set -- $(_vm_mem_info); mem="$1"; ram_used="$2"; ram_total="$3"
+    set -- $(_vm_disk_info); disk_pct="$1"; disk_used="$2"; disk_total="$3"
     clear 2>/dev/null || true
-    printf '%b\n' "${C_BLUE}============================================================${C_RESET}"
-    printf '%b\n' "${C_MAGENTA}   VPS MANAGER — SSH / VMess / VLESS / Trojan (Xray-core)   ${C_RESET}"
-    printf '%b\n' "${C_BLUE}============================================================${C_RESET}"
-    printf '  OS     : %s\n' "${os_name:-—}"
-    printf '  RAM    : %s\n' "${ram_str:-—}"
-    printf '  SWAP   : %s\n' "${swap_str:-—}"
-    printf '  CITY   : %s\n' "$city"
-    printf '  ISP    : %s\n' "$isp"
-    printf '  IP     : %b%s%b\n' "$C_RED" "$ip_pub" "$C_RESET"
-    printf '  DOMAIN : %s\n' "${domain:-—}"
-    printf '  UPTIME : %s\n' "$up_str"
-    printf '%b\n' "${C_BLUE}------------------------------------------------------------${C_RESET}"
-    traffic_lines
-    printf '%b\n' "${C_BLUE}------------------------------------------------------------${C_RESET}"
-    printf '  XRAY: %b | SSH-WS: %b | NGINX: %b | BOT: %b | %b\n' "$xray_status" "$ws_status" "$nginx_status" "$bot_stat" "$health"
-    printf '%b\n' "${C_BLUE}------------------------------------------------------------${C_RESET}"
-    printf '  Akun: %s (aktif: %s, expired: %s) | Hampir expired (<=3 hari): %s\n' "$total" "$active" "$expired" "$expiring"
-    printf '%b\n' "${C_BLUE}============================================================${C_RESET}"
+    _vm_set_width
+    # --- Banner + info sistem ---
+    _vm_top
+    _vm_banner
+    _vm_mid
+    _vm_kv "OS" "${os_name:-—}"
+    _vm_bar "CPU" "$cpu_pct" "$(nproc 2>/dev/null || echo 1) core"
+    _vm_bar "RAM" "$mem" "$ram_used/$ram_total"
+    _vm_bar "DISK" "$disk_pct" "$disk_used/$disk_total"
+    _vm_kv "CITY" "$city"
+    _vm_kv "ISP" "$isp"
+    _vm_kv "IP" "$ip_pub" "$C_BLUE"
+    _vm_kv "DOMAIN" "${domain:-—}" "$C_BLUE"
+    _vm_kv "UPTIME" "$up_str"
+    # --- Traffic ---
+    _vm_div
+    _vm_traffic_kv
+    _vm_bot
+    echo
+    # --- Grid service ---
+    _vm_top
+    _vm_grid_row "XRAY" "$xray_status" "NGINX" "$nginx_status" "SSH-WS" "$ws_status"
+    _vm_grid_row "DROPBEAR" "$drop_status" "HAPROXY" "$hap_status" "UDPGW" "$udpgw_status"
+    _vm_grid_row "SLOWDNS" "$slow_status" "STATUS" "$stat_status" "PANEL" "$panel_status"
+    _vm_bot
+    echo
+    # --- Kotak info ---
+    _vm_top
+    _vm_kv "Version" "vps-manager"
+    _vm_kv "Order By" "ROODYZAIN" "$C_ORANGE"
+    _vm_kv "Client Name" "ROODYZAIN" "$C_ORANGE"
+    _vm_kv "Akun" "$total (aktif: $active, expired: $expired)" "$C_ORANGE"
+    _vm_bot
+}
+# Baris traffic MONTH/DAY (vnstat bila ada) di dalam box header.
+_vm_traffic_kv() {
+    local iface mrx mtx drx dtx mon_name day_name
+    iface=$(main_iface)
+    mon_name=$(LC_ALL=C date +%B); day_name=$(LC_ALL=C date +%A)
+    if command -v vnstat >/dev/null 2>&1; then
+        mrx=$(vnstat --json m 2>/dev/null | jq -r --arg i "$iface" '.interfaces[] | select(.id==$i) | .traffic.months[-1].rx // 0')
+        mtx=$(vnstat --json m 2>/dev/null | jq -r --arg i "$iface" '.interfaces[] | select(.id==$i) | .traffic.months[-1].tx // 0')
+        drx=$(vnstat --json d 2>/dev/null | jq -r --arg i "$iface" '.interfaces[] | select(.id==$i) | .traffic.days[-1].rx // 0')
+        dtx=$(vnstat --json d 2>/dev/null | jq -r --arg i "$iface" '.interfaces[] | select(.id==$i) | .traffic.days[-1].tx // 0')
+        [[ "$mrx" =~ ^[0-9]+$ ]] || mrx=0
+        [[ "$mtx" =~ ^[0-9]+$ ]] || mtx=0
+        [[ "$drx" =~ ^[0-9]+$ ]] || drx=0
+        [[ "$dtx" =~ ^[0-9]+$ ]] || dtx=0
+        _vm_kv "MONTH" "$(fmt_bytes "$((mrx+mtx))")   [$mon_name]"
+        _vm_kv "RX" "$(fmt_bytes "$mrx")"
+        _vm_kv "TX" "$(fmt_bytes "$mtx")"
+        _vm_div
+        _vm_kv "DAY" "$(fmt_bytes "$((drx+dtx))")   [$day_name]"
+        _vm_kv "RX" "$(fmt_bytes "$drx")"
+        _vm_kv "TX" "$(fmt_bytes "$dtx")"
+    else
+        local rx tx
+        rx=$(cat "/sys/class/net/$iface/statistics/rx_bytes" 2>/dev/null || echo 0)
+        tx=$(cat "/sys/class/net/$iface/statistics/tx_bytes" 2>/dev/null || echo 0)
+        _vm_kv "TOTAL" "$(fmt_bytes "$((rx+tx))") (sejak boot)"
+        _vm_kv "RX" "$(fmt_bytes "$rx")"
+        _vm_kv "TX" "$(fmt_bytes "$tx")"
+        _vm_div
+        _vm_kv "DAY" "— (pasang vnstat: apt install vnstat)"
+        _vm_kv "RX" "—"
+        _vm_kv "TX" "—"
+    fi
+    _vm_kv "TRAFFIC" "$(traffic_speed)"
 }
 show_menu() {
-    printf '  %b01%b) %-24s %b08%b) %s\n' "$C_CYAN" "$C_RESET" "Install / Update" "$C_CYAN" "$C_RESET" "Perpanjang Akun"
-    printf '  %b02%b) %-24s %b09%b) %s\n' "$C_CYAN" "$C_RESET" "Buat Akun SSH" "$C_CYAN" "$C_RESET" "Link Akun"
-    printf '  %b03%b) %-24s %b10%b) %s\n' "$C_CYAN" "$C_RESET" "Buat Akun VMess" "$C_CYAN" "$C_RESET" "Uninstall Bersih"
-    printf '  %b04%b) %-24s %b11%b) %s\n' "$C_CYAN" "$C_RESET" "Buat Akun VLESS" "$C_CYAN" "$C_RESET" "Bot Telegram"
-    printf '  %b05%b) %-24s %b12%b) %s\n' "$C_CYAN" "$C_RESET" "Buat Akun Trojan" "$C_CYAN" "$C_RESET" "Features"
-    printf '  %b06%b) %-24s %b13%b) %s\n' "$C_CYAN" "$C_RESET" "List Semua Akun" "$C_CYAN" "$C_RESET" "Buat Akun Shadowsocks"
-    printf '  %b07%b) %-24s %b00%b) %s\n' "$C_CYAN" "$C_RESET" "Hapus Akun" "$C_CYAN" "$C_RESET" "Keluar"
+    _vm_set_width
+    _vm_top
+    _vm_menu_row "01" "Install / Update" "08" "Perpanjang Akun"
+    _vm_menu_row "02" "Buat Akun SSH" "09" "Link Akun"
+    _vm_menu_row "03" "Buat Akun VMess" "10" "Uninstall Bersih"
+    _vm_menu_row "04" "Buat Akun VLESS" "11" "Bot Telegram"
+    _vm_menu_row "05" "Buat Akun Trojan" "12" "Features"
+    _vm_menu_row "06" "List Semua Akun" "13" "Buat Akun Shadowsocks"
+    _vm_menu_row "07" "Hapus Akun" "00" "Keluar"
+    _vm_bot
     echo
 }
 menu_loop() {
@@ -6201,7 +6442,7 @@ menu_loop() {
         show_header
         show_menu
         local pilih=""
-        read -r -p "Pilih menu [0-13]: " pilih || exit 0
+        read -r -p "  > Pilih menu > " pilih || exit 0
         # PENTING: setiap aksi dibungkus "|| warn" supaya kegagalan (mis. install
         # batal karena port dipakai) kembali ke menu, BUKAN keluar script.
         # Sebelum perbaikan ini, "return 1" dari do_install + set -e membuat
