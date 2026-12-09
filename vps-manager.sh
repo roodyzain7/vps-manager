@@ -3606,16 +3606,21 @@ submenu_create() {
         echo "  3) Trial 1 jam"
         echo "  4) List Akun"
         echo "  5) Hapus Akun"
+        echo "  6) Link Akun"
         echo "  0) Kembali"
         echo "----------------------------------------------------------"
         local pilih=""
-        read -r -p "Pilih [0-5]: " pilih || return 0
+        read -r -p "Pilih [0-6]: " pilih || return 0
         case "$pilih" in
             1) create_account "$proto"; return 0 ;;
             2) create_trial "$proto" 30; return 0 ;;
             3) create_trial "$proto" 60; return 0 ;;
             4) list_accounts "$proto" ;;
             5) delete_account "$proto" ;;
+            6) local chosen lname
+               chosen=$(select_account "$proto") || continue
+               lname=$(printf '%s' "$chosen" | cut -f2)
+               show_link "$proto" "$lname" ;;
             0) return 0 ;;
             *) error "Pilihan tidak valid: ${pilih}" ;;
         esac
@@ -3855,7 +3860,7 @@ show_link() {
     mode=$(state_get '.install.mode // ""')
     domain=$(state_get '.install.domain // ""')
     if [[ -z "$mode" ]]; then
-        error "Belum terinstall (mode kosong). Jalankan menu 1 dulu."
+        error "Belum terinstall (mode kosong). Jalankan install dulu."
         return 1
     fi
     # Alamat yang dipakai klien: domain bila mode domain, bila tidak IP publik VPS.
@@ -6440,10 +6445,10 @@ show_menu() {
     _vm_set_width
     _vm_top
     _vm_menu_row "01" "Buat Akun SSH" "06" "Perpanjang Akun"
-    _vm_menu_row "02" "Buat Akun VMess" "07" "Link Akun"
-    _vm_menu_row "03" "Buat Akun VLESS" "08" "Uninstall Bersih"
-    _vm_menu_row "04" "Buat Akun Trojan" "09" "Bot Telegram"
-    _vm_menu_row "05" "Buat Akun Shadowsocks" "10" "Features"
+    _vm_menu_row "02" "Buat Akun VMess" "07" "Uninstall Bersih"
+    _vm_menu_row "03" "Buat Akun VLESS" "08" "Bot Telegram"
+    _vm_menu_row "04" "Buat Akun Trojan" "09" "Features"
+    _vm_menu_row "05" "Buat Akun Shadowsocks" "" ""
     _vm_menu_row "00" "Keluar" "" ""
     _vm_bot
     echo
@@ -6462,9 +6467,9 @@ menu_loop() {
         # (9 Des 2026) — install VPS baru tetap lewat command-line (main ->
         # do_install), bukan dari menu, supaya tidak tertekan tanpa sengaja
         # di VPS live (menu 1 bisa menghapus lokasi /panel/ di nginx).
-        # List dan Hapus akun TIDAK lagi di menu utama (dipindah ke submenu
-        # per-protokol sejak 9 Des 2026) — submenu_create memanggil
-        # list_accounts/delete_account dengan filter protokolnya.
+        # List, Hapus, dan Link akun TIDAK lagi di menu utama (dipindah ke
+        # submenu per-protokol sejak 9 Des 2026) — submenu_create memanggil
+        # list_accounts/delete_account/show_link dengan filter protokolnya.
         case "$pilih" in
             1)  submenu_create ssh "SSH" || warn "Buat akun SSH tidak selesai — kembali ke menu." ;;
             2)  submenu_create vmess "VMess" || warn "Buat akun VMess tidak selesai — kembali ke menu." ;;
@@ -6472,10 +6477,9 @@ menu_loop() {
             4)  submenu_create trojan "Trojan" || warn "Buat akun Trojan tidak selesai — kembali ke menu." ;;
             5)  submenu_create ss "Shadowsocks" || warn "Buat akun Shadowsocks tidak selesai — kembali ke menu." ;;
             6)  renew_account || warn "Perpanjang tidak selesai — kembali ke menu." ;;
-            7)  show_link || warn "Tampilkan link gagal — kembali ke menu." ;;
-            8)  do_uninstall || warn "Uninstall tidak selesai — kembali ke menu." ;;
-            9)  submenu_bot || warn "Menu bot tidak selesai — kembali ke menu." ;;
-            10) submenu_features || warn "Menu features tidak selesai — kembali ke menu." ;;
+            7)  do_uninstall || warn "Uninstall tidak selesai — kembali ke menu." ;;
+            8)  submenu_bot || warn "Menu bot tidak selesai — kembali ke menu." ;;
+            9)  submenu_features || warn "Menu features tidak selesai — kembali ke menu." ;;
             0)  echo "Sampai jumpa!"; exit 0 ;;
             *)  error "Pilihan tidak valid: ${pilih}" ;;
         esac
