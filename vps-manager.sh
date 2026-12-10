@@ -1257,6 +1257,17 @@ setup_slowdns() {
     [[ -n "$bind_ip" ]] || bind_ip="0.0.0.0"
     iface=$(ip -o -4 address show to "$bind_ip/32" 2>/dev/null | awk '{print $2}' | head -1)
     [[ -n "$iface" ]] || iface="eth0"
+    # Buffer UDP besar (biar paket DNS tidak drop saat ramai; default
+    # sistem cuma 208KB). MTU dnstt sudah optimal (default 1232).
+    cat > /etc/sysctl.d/99-roodyzain-slowdns.conf <<'EOF'
+# SlowDNS: buffer UDP besar supaya paket DNS tidak drop saat ramai.
+net.core.rmem_max = 2097152
+net.core.wmem_max = 2097152
+net.core.rmem_default = 262144
+net.core.wmem_default = 262144
+net.ipv4.udp_mem = 4096 16384 33554432
+EOF
+    sysctl -p /etc/sysctl.d/99-roodyzain-slowdns.conf 2>/dev/null || true
     # Matikan + nonaktifkan service lama (dnstt-server) bila ada,
     # supaya UDP 53 bebas dan tidak ada sisa service lama yang jalan.
     systemctl stop dnstt-server 2>/dev/null || true
