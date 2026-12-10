@@ -1329,6 +1329,35 @@ slowdns_client_block() {
     echo "Public Key : $pubkey"
 }
 
+slowdns_ssh_block() {
+    # $1=name $2=password $3=addr — Seksi "SSH DNSTT" untuk hasil CEK AKUN
+    # SSH (buat akun + Link Akun): config HTTP Custom lewat DNS
+    # (host:53@user:pass) + setting SlowDNS lengkap (Nameserver, DNS
+    # Server, Public Key, Type NULL). SSH lewat DNSTT jalan karena
+    # upstream SlowDNS adalah sslh (SSH 22). Diam bila SlowDNS belum
+    # terpasang (tidak ada key/domain) — hasil akun tetap bersih.
+    # Bila password kosong (akun lama), baris config dilewati tapi
+    # setting SlowDNS tetap ditampilkan.
+    local name="${1:-}" pass="${2:-}" addr="${3:-}"
+    local domain pubkey vps_ip
+    [[ -z "$name" || -z "$addr" ]] && return 0
+    domain=$(slowdns_domain)
+    [[ -z "$domain" ]] && return 0
+    [[ -f "$SLOWDNS_DIR/server.pub" ]] || return 0
+    pubkey=$(cat "$SLOWDNS_DIR/server.pub" 2>/dev/null)
+    [[ -z "$pubkey" ]] && return 0
+    vps_ip=$(state_get '.install.ip // ""' 2>/dev/null)
+    echo
+    echo "SSH DNSTT (DNS TUNNEL)"
+    if [[ -n "$pass" ]]; then
+        echo "SSH DNSTT  : ${addr}:53@${name}:${pass}"
+    fi
+    echo "Nameserver : $domain"
+    echo "DNS Server : ${vps_ip:-$addr}"
+    echo "Public Key : $pubkey"
+    echo "Type       : NULL"
+}
+
 feat_install_slowdns() {
     # Menu install SlowDNS (Features 30).
     setup_slowdns || return 1
@@ -3415,8 +3444,8 @@ create_ssh() {
     echo "CONFIG HTTP CUSTOM"
     echo "SSH WEBSOCKET : ${addr}:80@${name}:${password}"
     echo "SSH SSL       : ${addr}:443@${name}:${password}"
-    # SSH juga bisa lewat SlowDNS: cantumkan Nameserver + Public Key.
-    slowdns_client_block
+    # SSH juga bisa lewat SlowDNS/DNSTT (host:53@user:pass + setting).
+    slowdns_ssh_block "$name" "$password" "$addr"
     echo "----------------------------------------"
 }
 
@@ -4094,8 +4123,8 @@ show_link() {
                 echo "SSH WEBSOCKET : ${addr}:80@${name}"
                 echo "SSH SSL       : ${addr}:443@${name}"
             fi
-            # SSH juga bisa lewat SlowDNS: cantumkan Nameserver + Public Key.
-            slowdns_client_block
+            # SSH juga bisa lewat SlowDNS/DNSTT (host:53@user:pass + setting).
+            slowdns_ssh_block "$name" "$pass" "$addr"
             echo "----------------------------------------"
             return 0
             ;;
