@@ -103,6 +103,13 @@ readonly SLOWDNS_B64_BASE="https://raw.githubusercontent.com/roodyzain7/vps-mana
 readonly SLOWDNS_UDP_PORT=53
 readonly SLOWDNS_MUX_PORT=2222
 readonly SLOWDNS_XRAY_PORT=10086
+# SlowDNS 1FTunnel (dnstt khusus 1FTunnel) — dipasang via installer
+# mode-switch (fodder/slowdns-1ftunnel/setup-1ftunnel-slowdns.sh):
+# dnstt pegang UDP 53, HC pindah loopback. Domain SSH ns1ft.<domain>
+# (upstream sslh 2222), domain Xray x1ft.<domain> (VLESS/VMess/Trojan).
+# Keypair dibuat fresh di VPS target — BUKAN disalin dari VPS NEXUS.
+readonly DNSTT_1FT_DIR="/root/slowdns-1ftunnel"
+readonly DNSTT_1FT_PUBKEY_FILE="/root/slowdns-1ftunnel/server.pub"
 readonly OVPN_DIR="/etc/openvpn/server"
 readonly OVPN_WS_DIR="/opt/ws-ovpn"
 
@@ -598,6 +605,20 @@ build_xray_config() {
                settings: {clients: $vless, decryption: "none"},
                streamSettings: {network: "tcp"},
                tag: "vless-slowdns"},
+              {port: 10087, listen: "127.0.0.1", protocol: "vmess",
+               settings: {clients: $vmess},
+               streamSettings: {network: "tcp"},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "vmess-slowdns"},
+              {port: 10088, listen: "127.0.0.1", protocol: "trojan",
+               settings: {clients: $trojan},
+               streamSettings: {network: "tcp"},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "trojan-slowdns"},
+              {port: 10089, listen: "127.0.0.1", protocol: "dokodemo-door",
+               settings: {address: "127.0.0.1", port: 10086, network: "tcp"},
+               sniffing: {enabled: true, destOverride: ["http", "tls"], routeOnly: true},
+               tag: "slowdns-mux"},
               {port: 10085, listen: "127.0.0.1", protocol: "dokodemo-door",
                settings: {address: "127.0.0.1"},
                tag: "api"}
@@ -620,10 +641,19 @@ build_xray_config() {
           ),
           outbounds: [
             {protocol: "freedom", tag: "direct"},
-            {protocol: "blackhole", tag: "blocked"}
+            {protocol: "blackhole", tag: "blocked"},
+            {protocol: "freedom", tag: "slowdns-vless", settings: {redirect: "127.0.0.1:10086"}},
+            {protocol: "freedom", tag: "slowdns-vmess", settings: {redirect: "127.0.0.1:10087"}},
+            {protocol: "freedom", tag: "slowdns-trojan", settings: {redirect: "127.0.0.1:10088"}}
           ],
           routing: {
-            rules: [{type: "field", inboundTag: ["api"], outboundTag: "api"}]
+            rules: [
+              {type: "field", inboundTag: ["api"], outboundTag: "api"},
+              {type: "field", inboundTag: ["slowdns-mux"], protocol: ["vless"], outboundTag: "slowdns-vless"},
+              {type: "field", inboundTag: ["slowdns-mux"], protocol: ["vmess"], outboundTag: "slowdns-vmess"},
+              {type: "field", inboundTag: ["slowdns-mux"], protocol: ["trojan"], outboundTag: "slowdns-trojan"},
+              {type: "field", inboundTag: ["slowdns-mux"], outboundTag: "slowdns-vless"}
+            ]
           }
         }' > "$tmp_cfg" || { error "Gagal membangun config Xray (jq)."; return 1; }
 
@@ -1312,11 +1342,51 @@ slowdns_info() {
     echo "Catatan: port UDP 53 harus terbuka di firewall VPS."
 }
 
+slowdns_proto_link() {
+    # $1=proto (vmess|trojan) $2=name $3=addr $4=cred (uuid/password)
+    # $5=label (slowdns|1ftunnel) — cetak LINK SlowDNS (TCP) siap import.
+    # VLESS punya render ◇ sendiri, tidak lewat sini. Link TCP-nya sama
+    # untuk HC dan 1FTunnel; bedanya cuma setting SlowDNS (nameserver /
+    # public key / type) yang ditampilkan di blok masing-masing.
+    local proto="$1" name="$2" addr="$3" cred="$4" label="$5"
+    local link="" j="" port="443" net="tcp" path="" host=""
+    # 1FTunnel pakai WS port 80 untuk SlowDNS (VLESS/VMess/Trojan) —
+    # dnstt -xray-route memang buat WebSocket; HC tetap TCP port 443.
+    if [[ "$label" == "1ftunnel" ]]; then
+        port="80"; net="ws"; host="$addr"
+        [[ "$proto" == "vmess" ]] && path="/vmess"
+        [[ "$proto" == "trojan" ]] && path="/trojan"
+    fi
+    if [[ "$proto" == "vmess" ]]; then
+        j=$(jq -n -c --arg ps "${name}-${label}" --arg add "$addr" --arg id "$cred" --arg port "$port" --arg net "$net" --arg host "$host" --arg path "$path" \
+            '{v:"2", ps:$ps, add:$add, port:$port, id:$id, aid:"0", net:$net, type:"none", host:$host, path:$path, tls:""}')
+        [[ -z "$j" ]] && return 0
+        link="vmess://$(printf '%s' "$j" | base64 -w0)"
+    elif [[ "$proto" == "trojan" ]]; then
+        if [[ "$net" == "ws" ]]; then
+            link="trojan://${cred}@${addr}:${port}?security=none&type=ws&host=${addr}&path=${path}#${name}-${label}"
+        else
+            link="trojan://${cred}@${addr}:${port}?security=none&type=tcp#${name}-${label}"
+        fi
+    else
+        return 0
+    fi
+    echo
+    if [[ "$label" == "1ftunnel" ]]; then
+        echo "LINK ${proto^^} 1FTUNNEL (SlowDNS WS)"
+    else
+        echo "LINK ${proto^^} SLOWDNS (HC, TCP)"
+    fi
+    echo "$link"
+}
+
 slowdns_client_block() {
-    # Blok SlowDNS untuk ditempel di hasil CEK AKUN (VMess/VLESS/Trojan):
-    # Nameserver + Public Key, supaya langsung bisa dipakai di klien
-    # SlowDNS tanpa buka menu 12 -> 30 lagi. Diam bila SlowDNS belum
-    # terpasang (tidak ada key/domain) — hasil akun tetap bersih.
+    # $1=proto $2=name $3=addr $4=cred — Blok SlowDNS untuk hasil CEK AKUN
+    # (VMess/Trojan): Nameserver + Public Key + LINK SlowDNS siap import
+    # (HC dan 1FTunnel), supaya langsung bisa dipakai di klien tanpa
+    # tulis manual. Diam bila SlowDNS belum terpasang (tidak ada
+    # key/domain) — hasil akun tetap bersih.
+    local proto="${1:-}" name="${2:-}" addr="${3:-}" cred="${4:-}"
     local domain pubkey
     domain=$(slowdns_domain)
     [[ -z "$domain" ]] && return 0
@@ -1327,6 +1397,37 @@ slowdns_client_block() {
     echo "SLOWDNS (DNS TUNNEL)"
     echo "Nameserver : $domain"
     echo "Public Key : $pubkey"
+    slowdns_proto_link "$proto" "$name" "$addr" "$cred" "slowdns"
+    slowdns_1ftunnel_block xray
+    slowdns_proto_link "$proto" "$name" "$addr" "$cred" "1ftunnel"
+}
+
+slowdns_1ftunnel_block() {
+    # Blok SlowDNS 1FTunnel untuk hasil CEK AKUN: Nameserver + DNS Server
+    # + Public Key + Type 1F. SSH pakai ns1ft (lewat sslh -> port 22).
+    # VLESS/VMess/Trojan pakai x1ft (lewat -xray-route dnstt langsung ke
+    # inbound, tanpa mux — mux merusak header VLESS: "invalid request
+    # version"). Diam bila 1FTunnel belum terpasang (tidak ada key) —
+    # hasil akun tetap bersih.
+    local kind="${1:-xray}"
+    local domain pubkey vps_ip base
+    [[ -f "$DNSTT_1FT_PUBKEY_FILE" ]] || return 0
+    pubkey=$(cat "$DNSTT_1FT_PUBKEY_FILE" 2>/dev/null)
+    [[ -z "$pubkey" ]] && return 0
+    base=$(state_get '.install.domain // ""' 2>/dev/null)
+    [[ -z "$base" ]] && return 0
+    if [[ "$kind" == "ssh" ]]; then
+        domain="ns1ft.$base"
+    else
+        domain="x1ft.$base"
+    fi
+    vps_ip=$(state_get '.install.ip // ""' 2>/dev/null)
+    echo
+    echo "SLOWDNS 1FTUNNEL"
+    echo "Nameserver : $domain"
+    echo "DNS Server : ${vps_ip:-$base}"
+    echo "Public Key : $pubkey"
+    echo "Type       : 1F"
 }
 
 slowdns_ssh_block() {
@@ -1356,6 +1457,7 @@ slowdns_ssh_block() {
     echo "DNS Server : ${vps_ip:-$addr}"
     echo "Public Key : $pubkey"
     echo "Type       : NULL"
+    slowdns_1ftunnel_block ssh
 }
 
 feat_install_slowdns() {
@@ -4054,6 +4156,28 @@ show_vless_diamond() {
         echo "$sep"
         echo "dnstt://${uuid}@${addr}:53?protocol=vless&domain=${domain}&dns=1.1.1.1%3A53&qtype=NULL&transport=udp&utls=none#${name}-DNSTT"
     fi
+    # SLOWDNS 1FTUNNEL (bila terpasang) — VLESS lewat x1ft (-xray-route
+    # langsung ke inbound; ns1ft lewat mux merusak header VLESS).
+    if [[ -f "$DNSTT_1FT_PUBKEY_FILE" ]]; then
+        local pubkey1ft base1ft
+        pubkey1ft=$(cat "$DNSTT_1FT_PUBKEY_FILE" 2>/dev/null)
+        base1ft=$(state_get '.install.domain // ""' 2>/dev/null)
+        if [[ -n "$pubkey1ft" && -n "$base1ft" ]]; then
+            vps_ip=$(state_get '.install.ip // ""' 2>/dev/null)
+            echo "$sep"
+            echo " SLOWDNS 1FTUNNEL"
+            echo "$sep"
+            echo "Nameserver : x1ft.$base1ft"
+            echo "Public Key : $pubkey1ft"
+            echo "DNS Server : ${vps_ip:-$addr}"
+            echo "Port       : 53 (UDP)"
+            echo "Type       : 1F"
+            echo "$sep"
+            echo " VLESS 1FTUNNEL"
+            echo "$sep"
+            echo "vless://${uuid}@${addr}:80?encryption=none&security=none&type=ws&host=${addr}&path=/vless#${name}-1ftunnel"
+        fi
+    fi
     echo "$sep"
     echo "Aktif Selama   : ${dur}"
     echo "Dibuat Pada    : $(indo_date "$created")"
@@ -4282,11 +4406,14 @@ show_link() {
         echo "LINK ${proto_label} GRPC"
         echo "$link_grpc"
     fi
-    # VMess/Trojan: cantumkan Nameserver + Public Key SlowDNS
-    # (bila terpasang) supaya akun langsung bisa dipakai mode SlowDNS.
+    # VMess/Trojan: cantumkan Nameserver + Public Key + LINK SlowDNS
+    # siap import (HC dan 1FTunnel) supaya akun langsung bisa dipakai
+    # mode SlowDNS tanpa tulis manual.
     # (VLESS punya render ◇ sendiri — lihat show_vless_diamond.)
-    if [[ "$proto" == "vmess" || "$proto" == "trojan" ]]; then
-        slowdns_client_block
+    if [[ "$proto" == "vmess" ]]; then
+        slowdns_client_block "$proto" "$name" "$addr" "$uuid"
+    elif [[ "$proto" == "trojan" ]]; then
+        slowdns_client_block "$proto" "$name" "$addr" "$pw"
     fi
     echo "----------------------------------------"
 }
