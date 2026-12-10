@@ -1261,8 +1261,8 @@ setup_slowdns() {
     # sistem cuma 208KB). MTU dnstt sudah optimal (default 1232).
     cat > /etc/sysctl.d/99-roodyzain-slowdns.conf <<'EOF'
 # SlowDNS: buffer UDP besar supaya paket DNS tidak drop saat ramai.
-net.core.rmem_max = 2097152
-net.core.wmem_max = 2097152
+net.core.rmem_max = 4194304
+net.core.wmem_max = 4194304
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
 net.ipv4.udp_mem = 4096 16384 33554432
