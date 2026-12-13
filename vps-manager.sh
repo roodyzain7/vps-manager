@@ -1393,22 +1393,14 @@ slowdns_proto_link() {
 
 slowdns_client_block() {
     # $1=proto $2=name $3=addr $4=cred — Blok SlowDNS untuk hasil CEK AKUN
-    # (VMess/Trojan): Nameserver + Public Key + LINK SlowDNS siap import
-    # (HC dan 1FTunnel), supaya langsung bisa dipakai di klien tanpa
-    # tulis manual. Diam bila SlowDNS belum terpasang (tidak ada
-    # key/domain) — hasil akun tetap bersih.
+    # (VMess/Trojan): HANYA 1FTunnel (Type 1F) + LINK 1FTunnel siap import.
+    # HC (Type NULL) TIDAK ditampilkan untuk VMess/Trojan (12 Des 2026):
+    # mux dokodemo-door 10089 tidak bisa membedakan VLESS/VMess/Trojan
+    # (sniffing Xray cuma kenal HTTP/TLS/QUIC/BitTorrent), jadi semua
+    # trafik HC jatuh ke VLESS dan VMess/Trojan lewat HC pasti gagal.
+    # HC hanya untuk VLESS/SSH. Diam bila 1FTunnel belum terpasang
+    # (tidak ada key) — hasil akun tetap bersih.
     local proto="${1:-}" name="${2:-}" addr="${3:-}" cred="${4:-}"
-    local domain pubkey
-    domain=$(slowdns_domain)
-    [[ -z "$domain" ]] && return 0
-    [[ -f "$SLOWDNS_DIR/server.pub" ]] || return 0
-    pubkey=$(cat "$SLOWDNS_DIR/server.pub" 2>/dev/null)
-    [[ -z "$pubkey" ]] && return 0
-    echo
-    echo "SLOWDNS (DNS TUNNEL)"
-    echo "Nameserver : $domain"
-    echo "Public Key : $pubkey"
-    slowdns_proto_link "$proto" "$name" "$addr" "$cred" "slowdns"
     slowdns_1ftunnel_block xray
     slowdns_proto_link "$proto" "$name" "$addr" "$cred" "1ftunnel"
 }
@@ -3642,9 +3634,9 @@ create_trojan() {
     valid_days "$days" || { error "Hari tidak valid: $days"; return 1; }
     if [[ -z "$password" ]]; then
         if [[ -t 0 ]]; then
-        read -r -s -p "Password Trojan (kosongkan = acak kuat): " password; echo
+        read -r -s -p "Password Trojan (kosongkan = UUID): " password; echo
         fi
-        [[ -z "$password" ]] && password=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20)
+        [[ -z "$password" ]] && password=$(gen_uuid)
     fi
     if ((${#password} < 8)); then error "Password minimal 8 karakter."; return 1; fi
     local expiry acc
@@ -3724,7 +3716,8 @@ create_trial() {
     local password=""
     case "$proto" in
         ssh) password=$(random_password 12) ;;
-        trojan|ss) password=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20) ;;
+        trojan) password=$(gen_uuid) ;;
+        ss) password=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20) ;;
     esac
     # Buat akun 1 hari via create_* (stdin /dev/null agar prompt opsional
     # seperti Limit IP tidak muncul — trial harus sekali jadi).
