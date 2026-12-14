@@ -10,6 +10,10 @@ web. Untuk administrasi server sendiri (legal), bukan backdoor.
 > GitHub raw, merangkai, memverifikasi checksum, lalu memasang service
 > `slowdns` (UDP 53 → sslh 127.0.0.1:2222 → SSH 22 / VLESS TCP 10086).
 > Tidak lagi build dnstt-server dari source (diganti 9 Des 2026).
+> `setup_slowdns` juga memasang BBR + fq dan bind `0.0.0.0:53`
+> (stub systemd-resolved dimatikan), disamakan dengan ROODYZAIN
+> 233/182 pada 14 Des 2026 supaya install ulang tidak mengembalikan
+> config lama sg1.
 
 ## Ringkas
 

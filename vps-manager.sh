@@ -1247,13 +1247,12 @@ setup_slowdns() {
     [[ -n "$vps_ip" ]] || { error "IP publik VPS tidak ketahuan — cek internet."; return 1; }
     # IP publik TIDAK ada di interface lokal (cloud NAT: eth0 pegang IP
     # privat, mis. 10.3.0.4) — bind ke IP publik gagal "cannot assign
-    # requested address". Bind ke IP lokal (sumber default route) atau
-    # 0.0.0.0 bila deteksi gagal; trafik ke IP publik diteruskan NAT.
+    # requested address". SlowDNS bind ke 0.0.0.0 (sama seperti ROODYZAIN
+    # di 233/182; trafik ke IP publik diteruskan NAT). IP lokal tetap
+    # dideteksi untuk aturan iptables NOTRACK di unit slowdns.
     local bind_ip iface
     bind_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
     [[ -n "$bind_ip" ]] || bind_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    # JANGAN fallback ke 0.0.0.0: di Ubuntu, 0.0.0.0:53 bentrok dengan
-    # systemd-resolved (127.0.0.53:53) -> "bind: address already in use".
     [[ -n "$bind_ip" ]] || bind_ip="0.0.0.0"
     iface=$(ip -o -4 address show to "$bind_ip/32" 2>/dev/null | awk '{print $2}' | head -1)
     [[ -n "$iface" ]] || iface="eth0"
@@ -1261,6 +1260,10 @@ setup_slowdns() {
     # sistem cuma 208KB). MTU dnstt sudah optimal (default 1232).
     cat > /etc/sysctl.d/99-roodyzain-slowdns.conf <<'EOF'
 # SlowDNS: buffer UDP besar supaya paket DNS tidak drop saat ramai.
+# BBR + fq disamakan dengan ROODYZAIN (233/182) — 14 Des 2026 sg1
+# dipasang live, file ini membuatnya permanen saat install ulang.
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 4194304
 net.core.wmem_max = 4194304
 net.core.rmem_default = 262144
@@ -1272,12 +1275,29 @@ EOF
     # supaya UDP 53 bebas dan tidak ada sisa service lama yang jalan.
     systemctl stop dnstt-server 2>/dev/null || true
     systemctl disable dnstt-server 2>/dev/null || true
+    # Bebaskan UDP 53 untuk bind 0.0.0.0:53: matikan stub listener
+    # systemd-resolved (127.0.0.53:53), arahkan /etc/resolv.conf ke DNS
+    # upstream asli supaya resolusi DNS server tetap jalan. Cara sama
+    # persis setup.sh ROODYZAIN (terbukti di 233 + sg1 14 Des 2026).
+    if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+        if ! grep -q "^DNSStubListener=no" /etc/systemd/resolved.conf 2>/dev/null; then
+            if grep -q "DNSStubListener" /etc/systemd/resolved.conf 2>/dev/null; then
+                sed -i "s/^#\?DNSStubListener=.*/DNSStubListener=no/" /etc/systemd/resolved.conf
+            else
+                printf "[Resolve]\nDNSStubListener=no\n" >> /etc/systemd/resolved.conf
+            fi
+        fi
+        rm -f /etc/resolv.conf
+        ln -s /run/systemd/resolve/resolv.conf /etc/resolv.conf
+        systemctl restart systemd-resolved 2>/dev/null \
+            || warn "Gagal restart systemd-resolved — SlowDNS mungkin bentrok port 53."
+    fi
     slowdns_install_binary || return 1
     slowdns_ensure_keys || return 1
     # Config (format sama seperti install.sh paket SlowDNS).
     cat > "$SLOWDNS_DIR/slowdns.env" <<EOF
 SLOWDNS_BINARY="slowdns"
-SLOWDNS_UDP_ADDR="$bind_ip:$SLOWDNS_UDP_PORT"
+SLOWDNS_UDP_ADDR="0.0.0.0:$SLOWDNS_UDP_PORT"
 SLOWDNS_PRIVKEY_FILE="$SLOWDNS_DIR/server.key"
 SLOWDNS_DOMAIN="$domain"
 SLOWDNS_UPSTREAM_ADDR="127.0.0.1:$SLOWDNS_MUX_PORT"
@@ -1287,7 +1307,7 @@ SLOWDNS_DIRECT_INTERFACE=""
 SLOWDNS_DIRECT_BINDINGS="$bind_ip,$iface"
 EOF
     chmod 600 "$SLOWDNS_DIR/slowdns.env" 2>/dev/null || true
-    # Service slowdns: UDP <IP lokal>:53, forward ke sslh 127.0.0.1:2222.
+    # Service slowdns: UDP 0.0.0.0:53, forward ke sslh 127.0.0.1:2222.
     # NOTRACK iptables di ExecStartPre/ExecStopPost (cek dulu pakai -C
     # supaya tidak dobel tiap restart) — seperti install.sh paket SlowDNS.
     cat > /etc/systemd/system/slowdns.service <<EOF
@@ -1321,7 +1341,7 @@ EOF
         || { warn "slowdns gagal start — cek: systemctl status slowdns (port 53 mungkin dipakai layanan lain)."; return 1; }
     sleep 1
     if chk_slowdns; then
-        info "SlowDNS jalan (UDP $bind_ip:$SLOWDNS_UDP_PORT, domain $domain; IP publik $vps_ip)."
+        info "SlowDNS jalan (UDP 0.0.0.0:$SLOWDNS_UDP_PORT, domain $domain; IP publik $vps_ip)."
         ufw allow 53/udp 2>/dev/null || true
     else
         warn "SlowDNS belum jalan — cek: systemctl status slowdns"
