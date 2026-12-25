@@ -110,6 +110,11 @@ readonly SLOWDNS_XRAY_PORT=10086
 # Keypair dibuat fresh di VPS target — BUKAN disalin dari VPS NEXUS.
 readonly DNSTT_1FT_DIR="/root/slowdns-1ftunnel"
 readonly DNSTT_1FT_PUBKEY_FILE="/root/slowdns-1ftunnel/server.pub"
+# SlowDNS Surya — binary loopback 127.0.0.1:5302, domain surya.<domain>
+# diteruskan binary 1FTunnel di UDP 53 (-dnstt-domain/-dnstt-forward).
+# Hanya VLESS/SSH (upstream sslh 2222 + sniff HTTP/TLS).
+readonly SURYA_DIR="/root/slowdns-surya"
+readonly SURYA_PUBKEY_FILE="/root/slowdns-surya/server.pub"
 readonly OVPN_DIR="/etc/openvpn/server"
 readonly OVPN_WS_DIR="/opt/ws-ovpn"
 
@@ -1371,11 +1376,12 @@ slowdns_info() {
     echo "Klien: aplikasi SlowDNS / HTTP Custom (mode SlowDNS) dengan"
     echo "Nameserver: $domain, Public Key di atas, akun SSH/VLESS biasa."
     echo "Catatan: port UDP 53 harus terbuka di firewall VPS."
+    slowdns_surya_block "${vps_ip:-}" "" ""
 }
 
 slowdns_proto_link() {
     # $1=proto (vmess|trojan) $2=name $3=addr $4=cred (uuid/password)
-    # $5=label (slowdns|1ftunnel) — cetak LINK SlowDNS (TCP) siap import.
+    # $5=label (slowdns|1ftunnel|surya) — cetak LINK SlowDNS siap import.
     # VLESS punya render ◇ sendiri, tidak lewat sini. Link TCP-nya sama
     # untuk HC dan 1FTunnel; bedanya cuma setting SlowDNS (nameserver /
     # public key / type) yang ditampilkan di blok masing-masing.
@@ -1383,7 +1389,8 @@ slowdns_proto_link() {
     local link="" j="" port="443" net="tcp" path="" host=""
     # 1FTunnel pakai WS port 80 untuk SlowDNS (VLESS/VMess/Trojan) —
     # dnstt -xray-route memang buat WebSocket; HC tetap TCP port 443.
-    if [[ "$label" == "1ftunnel" ]]; then
+    if [[ "$label" == "1ftunnel" ]] || { [[ "$label" == "surya" && "$proto" == "vmess" ]]; }; then
+        # VMess Surya WS 80 /vmess lewat sniff-http binary Surya.
         port="80"; net="ws"; host="$addr"
         [[ "$proto" == "vmess" ]] && path="/vmess"
         [[ "$proto" == "trojan" ]] && path="/trojan"
@@ -1405,6 +1412,8 @@ slowdns_proto_link() {
     echo
     if [[ "$label" == "1ftunnel" ]]; then
         echo "LINK ${proto^^} 1FTUNNEL (SlowDNS WS)"
+    elif [[ "$label" == "surya" ]]; then
+        echo "LINK ${proto^^} SURYA (SlowDNS WS)"
     else
         echo "LINK ${proto^^} SLOWDNS (HC, TCP)"
     fi
@@ -1418,9 +1427,13 @@ slowdns_client_block() {
     # mux dokodemo-door 10089 tidak bisa membedakan VLESS/VMess/Trojan
     # (sniffing Xray cuma kenal HTTP/TLS/QUIC/BitTorrent), jadi semua
     # trafik HC jatuh ke VLESS dan VMess/Trojan lewat HC pasti gagal.
-    # HC hanya untuk VLESS/SSH. Diam bila 1FTunnel belum terpasang
+    # HC hanya untuk VLESS/SSH. VMess Surya tampil (WS 80 /vmess
+    # lewat sniff-http binary Surya). Diam bila belum terpasang
     # (tidak ada key) — hasil akun tetap bersih.
     local proto="${1:-}" name="${2:-}" addr="${3:-}" cred="${4:-}"
+    if [[ "$proto" == "vmess" ]]; then
+        slowdns_surya_block "$addr" "$name" "$cred" "" "vmess"
+    fi
     slowdns_1ftunnel_block xray
     slowdns_proto_link "$proto" "$name" "$addr" "$cred" "1ftunnel"
 }
@@ -1453,6 +1466,50 @@ slowdns_1ftunnel_block() {
     echo "Type       : 1F"
 }
 
+slowdns_surya_block() {
+    # $1=addr (fallback DNS Server) $2=name $3=uuid (kosong utk SSH)
+    # $4=sep (opsional, gaya output VLESS) $5=proto (vless|vmess).
+    # Seksi SlowDNS Surya: Nameserver surya.<domain> + DNS Server +
+    # Public Key + Type Automatic + Verifikasi Nyalakan. VLESS TCP
+    # 443, VMess WS 80 /vmess. Diam bila Surya belum terpasang
+    # (tidak ada key) — hasil akun tetap bersih.
+    local addr="${1:-}" name="${2:-}" uuid="${3:-}" sep="${4:-}" proto="${5:-vless}"
+    local domain pubkey vps_ip base
+    [[ -f "$SURYA_PUBKEY_FILE" ]] || return 0
+    pubkey=$(cat "$SURYA_PUBKEY_FILE" 2>/dev/null)
+    [[ -z "$pubkey" ]] && return 0
+    base=$(state_get '.install.domain // ""' 2>/dev/null)
+    [[ -z "$base" ]] && return 0
+    domain="surya.$base"
+    vps_ip=$(state_get '.install.ip // ""' 2>/dev/null)
+    if [[ -n "$sep" ]]; then
+        echo "$sep"
+        echo " SLOWDNS SURYA"
+        echo "$sep"
+    else
+        echo
+        echo "SLOWDNS SURYA"
+    fi
+    echo "Nameserver : $domain"
+    echo "DNS Server : ${vps_ip:-${addr:-$base}}"
+    echo "Public Key : $pubkey"
+    echo "Type       : Automatic"
+    echo "Verifikasi : Nyalakan"
+    if [[ -n "$uuid" && -n "$name" && -n "$addr" ]]; then
+        if [[ "$proto" == "vmess" ]]; then
+            slowdns_proto_link "vmess" "$name" "$addr" "$uuid" "surya"
+        elif [[ -n "$sep" ]]; then
+            echo "$sep"
+            echo " VLESS SURYA"
+            echo "$sep"
+            echo "vless://${uuid}@${addr}:443?encryption=none&security=none&type=tcp#${name}-surya"
+        else
+            echo "LINK VLESS SURYA (SlowDNS TCP)"
+            echo "vless://${uuid}@${addr}:443?encryption=none&security=none&type=tcp#${name}-surya"
+        fi
+    fi
+}
+
 slowdns_ssh_block() {
     # $1=name $2=password $3=addr — Seksi "SSH DNSTT" untuk hasil CEK AKUN
     # SSH (buat akun + Link Akun): config HTTP Custom lewat DNS
@@ -1481,6 +1538,7 @@ slowdns_ssh_block() {
     echo "Public Key : $pubkey"
     echo "Type       : NULL"
     slowdns_1ftunnel_block ssh
+    slowdns_surya_block "$addr" "$name" ""
 }
 
 feat_install_slowdns() {
@@ -4209,6 +4267,8 @@ show_vless_diamond() {
             echo "vless://${uuid}@${addr}:80?encryption=none&security=none&type=ws&host=${addr}&path=/vless#${name}-1ftunnel"
         fi
     fi
+    # SLOWDNS SURYA (bila terpasang) — VLESS TCP 443 lewat surya.<domain>.
+    slowdns_surya_block "$addr" "$name" "$uuid" "$sep"
     echo "$sep"
     echo "Aktif Selama   : ${dur}"
     echo "Dibuat Pada    : $(indo_date "$created")"
