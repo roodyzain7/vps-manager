@@ -34,11 +34,11 @@ set -Eeuo pipefail
 # -----------------------------------------------------------------------------
 readonly SCRIPT_NAME="vps-manager"
 readonly STATE_DIR="/etc/vps-manager"
-readonly STATE_FILE="${STATE_DIR}/state.json"
+readonly STATE_FILE="${VPS_MANAGER_STATE_FILE:-${STATE_DIR}/state.json}"
 readonly BACKUP_DIR="${STATE_DIR}/backups"
 readonly SSL_DIR="${STATE_DIR}/ssl"
-readonly LOG_FILE="/var/log/vps-manager.log"
-readonly XRAY_CONFIG="/usr/local/etc/xray/config.json"
+readonly LOG_FILE="${VPS_MANAGER_LOG_FILE:-/var/log/vps-manager.log}"
+readonly XRAY_CONFIG="${VPS_MANAGER_XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
 readonly XRAY_BIN="/usr/local/bin/xray"
 readonly NGINX_CONF="/etc/nginx/conf.d/vps-manager.conf"
 readonly CRON_FILE="/etc/cron.d/vps-manager"
@@ -116,6 +116,12 @@ readonly DNSTT_1FT_PUBKEY_FILE="/root/slowdns-1ftunnel/server.pub"
 # lewat sniff-http binary Surya).
 readonly SURYA_DIR="/root/slowdns-surya"
 readonly SURYA_PUBKEY_FILE="/root/slowdns-surya/server.pub"
+# Unit front SlowDNS gabungan (1FTunnel/HC/Surya/DNSTT/MaxDNS, pola
+# ROODYZAIN): flag -dnstt-domain/-dnstt-forward + -max-* dibaca dari
+# ExecStart unit ini — pubkey/domain TIDAK di-hardcode di script.
+readonly SLOWDNS_FRONT_UNIT="${VPS_MANAGER_SLOWDNS_FRONT_UNIT:-/etc/systemd/system/slowdns-1ftunnel.service}"
+# File domain DNSTT (fallback pola ROODYZAIN /etc/xray/dnstt-domain).
+readonly DNSTT_DOMAIN_FILE="${VPS_MANAGER_DNSTT_DOMAIN_FILE:-/etc/xray/dnstt-domain}"
 readonly OVPN_DIR="/etc/openvpn/server"
 readonly OVPN_WS_DIR="/opt/ws-ovpn"
 
@@ -479,6 +485,136 @@ free_port_or_ask() {
     return 1
 }
 
+
+# ---------------------------------------------------------------------------
+# DNSTT (DeemXray) + MaxDNS — dibaca dari unit front SlowDNS gabungan.
+# Inbound vless-dnstt (transport "dnstt", 127.0.0.1:5353) HANYA dikenal
+# core Xray custom; core resmi menolak config-nya. Karena itu inbound
+# ditulis ulang generator HANYA bila rantai DNSTT terbukti ada (pasangan
+# -dnstt-domain/-dnstt-forward :5353 di unit front, file domain, state,
+# atau inbound manual yang sudah ada di config lama) — server tanpa
+# DNSTT tidak dipaksa dan tidak rusak, server ber-DNSTT (sg1) tidak
+# kehilangan inbound saat buat/hapus akun / cron expired rebuild config.
+# ---------------------------------------------------------------------------
+slowdns_front_flag() {
+    # $1=flag (mis. -max-domain) — nilai flag di ExecStart unit front.
+    [[ -f "$SLOWDNS_FRONT_UNIT" ]] || return 0
+    awk -v flag="$1" '/^ExecStart=/ { for (i=1;i<=NF;i++) {
+        v=""
+        if ($i==flag) v=$(i+1)
+        else if (index($i, flag "=") == 1) v=substr($i, length(flag) + 2)
+        if (v != "") { gsub(/^["'"'"']|["'"'"']$/, "", v); print v; exit }
+    } }' "$SLOWDNS_FRONT_UNIT" 2>/dev/null
+}
+
+slowdns_front_pair_domain() {
+    # $1=port forward (5353=DNSTT, 5302=Surya) — domain pasangan
+    # -dnstt-domain yang -dnstt-forward-nya berakhir :<port> (dipilih
+    # berdasar port, bukan kemunculan pertama).
+    [[ -f "$SLOWDNS_FRONT_UNIT" ]] || return 0
+    awk -v port="$1" '/^ExecStart=/ { dom=""; found=""
+        for (i=1;i<=NF;i++) {
+            tok=$i
+            if (tok=="-dnstt-domain") { dom=$(i+1); i++ }
+            else if (index(tok, "-dnstt-domain=") == 1) dom=substr(tok, 15)
+            else if (tok=="-dnstt-forward") {
+                if (dom != "" && $(i+1) ~ (":" port "$")) found=dom
+                dom=""; i++
+            }
+            else if (index(tok, "-dnstt-forward=") == 1) {
+                if (dom != "" && substr(tok, 16) ~ (":" port "$")) found=dom
+                dom=""
+            }
+        }
+        gsub(/^["'"'"']|["'"'"']$/, "", found); print found }' \
+        "$SLOWDNS_FRONT_UNIT" 2>/dev/null
+}
+
+dnstt_domain() {
+    # Domain DNSTT efektif, urutan bukti: pasangan unit front :5353 ->
+    # file /etc/xray/dnstt-domain -> state .install.dnstt_domain ->
+    # dnsttSettings.domain inbound vless-dnstt manual di config lama.
+    # Kosong = rantai DNSTT tidak terbukti, inbound tidak ditulis.
+    local d=""
+    d=$(slowdns_front_pair_domain 5353)
+    [[ -z "$d" && -s "$DNSTT_DOMAIN_FILE" ]] && d=$(head -n 1 "$DNSTT_DOMAIN_FILE" 2>/dev/null | tr -d '[:space:]')
+    [[ -z "$d" && -f "$STATE_FILE" ]] && d=$(state_get '.install.dnstt_domain // ""' 2>/dev/null)
+    if [[ -z "$d" && -f "$XRAY_CONFIG" ]]; then
+        d=$(jq -r '[.inbounds[]? | select(.tag=="vless-dnstt")
+                    | .streamSettings.dnsttSettings.domain // empty] | first // ""' \
+            "$XRAY_CONFIG" 2>/dev/null)
+    fi
+    [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || d=""
+    printf '%s' "$d"
+}
+
+maxdns_chain() {
+    # Cetak "<max-domain> <pubkey>" HANYA bila rantai MaxDNS lengkap:
+    # flag -max-domain + -max-privkey-file + -max-upstream ...:443 di
+    # unit front, dan max.pub pasangan privkey itu terbaca 64 hex.
+    # Pubkey dibaca dari file, tidak pernah di-hardcode.
+    local max_domain privkey upstream pubkey_file pubkey
+    max_domain=$(slowdns_front_flag -max-domain)
+    privkey=$(slowdns_front_flag -max-privkey-file)
+    upstream=$(slowdns_front_flag -max-upstream)
+    [[ -n "$max_domain" && -n "$privkey" && "$upstream" == *:443 ]] || return 1
+    [[ "$max_domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+    case "$privkey" in
+        *.key) pubkey_file="${privkey%.key}.pub" ;;
+        *)     pubkey_file="${privkey}.pub" ;;
+    esac
+    [[ -s "$pubkey_file" ]] || return 1
+    pubkey=$(tr -d '[:space:]' < "$pubkey_file" 2>/dev/null)
+    [[ "$pubkey" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+    printf '%s %s' "$max_domain" "$pubkey"
+}
+
+maxdns_urlencode() {
+    local s="$1" i c
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9._~-]) printf '%s' "$c" ;;
+            *) printf '%%%02X' "'$c" ;;
+        esac
+    done
+}
+
+maxdns_ss_link() {
+    # $1=password $2=method $3=addr(domain utama) — link MaxDNS SS,
+    # hanya bila rantai lengkap (maxdns_chain), method aes-128-gcm,
+    # dan akun benar-benar terdaftar di inbound ss-ws config aktif
+    # dengan method itu. Selain itu diam, return 1.
+    local pass="$1" method="$2" addr="$3" chain max_domain pubkey
+    [[ -n "$pass" && -n "$addr" && "$method" == "aes-128-gcm" ]] || return 1
+    chain=$(maxdns_chain) || return 1
+    max_domain="${chain%% *}"; pubkey="${chain##* }"
+    [[ -f "$XRAY_CONFIG" ]] || return 1
+    jq -e --arg pw "$pass" '[.inbounds[]? | select(.tag=="ss-ws")
+        | .settings.clients[]? | select(.password==$pw and .method=="aes-128-gcm")]
+        | length > 0' "$XRAY_CONFIG" >/dev/null 2>&1 || return 1
+    printf 'maxdns://%s@%s:53?domain=%s&mode=max&resolver=auto&proto=shadowsocks&password=%s&method=aes-128-gcm&addr=%s&port=443&sni=%s&path=%%2Fss-ws&net=ws&tls=1#maxss' \
+        "$pubkey" "$addr" "$max_domain" "$(maxdns_urlencode "$pass")" "$addr" "$addr"
+}
+
+maxdns_ss_block() {
+    # $1=password $2=method $3=addr — seksi MaxDNS di output akun SS.
+    # Rantai putus = diam (jangan janjikan jalur mati). Rantai lengkap
+    # tapi method lama bukan aes-128-gcm = sebut alasannya, tanpa link.
+    local pass="$1" method="$2" addr="$3" link
+    if link=$(maxdns_ss_link "$pass" "$method" "$addr"); then
+        echo
+        echo "MAXDNS (SHADOWSOCKS SLOWDNS)"
+        echo "$link"
+    elif [[ "$method" != "aes-128-gcm" ]] && maxdns_chain >/dev/null; then
+        echo
+        echo "MAXDNS (SHADOWSOCKS SLOWDNS)"
+        echo "Tidak tampil: method akun ini ${method}, MaxDNS wajib aes-128-gcm."
+        echo "Buat akun Shadowsocks baru (method aes-128-gcm) untuk link MaxDNS."
+    fi
+    return 0
+}
+
 # -----------------------------------------------------------------------------
 # Bangun config Xray dari state.json (dengan jq — tanpa interpolasi string mentah)
 # Aturan:
@@ -520,6 +656,13 @@ build_xray_config() {
 
     ss_clients=$(jq -c --argjson now "$now_epoch" '[.accounts[] | select(.protocol=="ss" and .status=="active" and ((.trial_until // 9999999999) > $now))
         | {password: .password, method: (.method // "aes-256-gcm"), email: .name}]' "$STATE_FILE")
+    # Client DNSTT: akun VLESS aktif yang sama, TANPA flow (flow hanya
+    # TCP/REALITY; di transport dnstt flow membuat client ditolak).
+    local vless_dnstt_clients dnstt_dom dnstt_on=0
+    vless_dnstt_clients=$(jq -c --argjson now "$now_epoch" '[.accounts[] | select(.protocol=="vless" and .status=="active" and ((.trial_until // 9999999999) > $now))
+        | {id: .uuid, email: .name}]' "$STATE_FILE")
+    dnstt_dom=$(dnstt_domain)
+    [[ -n "$dnstt_dom" ]] && dnstt_on=1
 
     mkdir -p "$(dirname "$XRAY_CONFIG")"
     jq -n \
@@ -527,6 +670,9 @@ build_xray_config() {
         --argjson vless "$vless_clients" \
         --argjson trojan "$trojan_clients" \
         --argjson ss "$ss_clients" \
+        --argjson vless_dnstt "$vless_dnstt_clients" \
+        --argjson dnstt_on "$dnstt_on" \
+        --arg dnstt_domain "$dnstt_dom" \
         --arg mode "$mode" \
         --arg vmess_path "$vmess_path" \
         --arg vless_path "$vless_path" \
@@ -643,6 +789,14 @@ build_xray_config() {
                },
                sniffing: {enabled: true, destOverride: ["http", "tls"]},
                tag: "vless-reality"}
+            ] else [] end)
+            + (if $dnstt_on == 1 then [
+              {port: 5353, listen: "127.0.0.1", protocol: "vless",
+               settings: {clients: $vless_dnstt, decryption: "none"},
+               streamSettings: {network: "dnstt",
+                 dnsttSettings: {domain: $dnstt_domain, transport: "udp"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "vless-dnstt"}
             ] else [] end)
           ),
           outbounds: [
@@ -976,6 +1130,17 @@ server {
     }
     location ${trojan_path} {
         proxy_pass http://127.0.0.1:${PORT_TROJAN_WS};
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+    }
+    # Shadowsocks WS path MaxDNS (/ss-ws, format link maxdns://):
+    # diteruskan ke inbound SS yang path-nya /ss. Tanpa rewrite ini
+    # request /ss-ws sampai Xray dengan path salah dan ditolak.
+    location = /ss-ws {
+        rewrite ^ /ss break;
+        proxy_pass http://127.0.0.1:${PORT_SS_WS};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -3761,6 +3926,8 @@ create_trojan() {
 
 create_ss() {
     # $1=name $2=days $3=password(opsional) — Shadowsocks via Xray (WS /ss + gRPC).
+    # Method aes-128-gcm: wajib untuk MaxDNS (link maxdns://); akun lama
+    # aes-256-gcm tetap jalan, outputnya tidak memuat link MaxDNS.
     local QUIET=1
     local name="${1:-}" days="${2:-}" password="${3:-}"
     [[ -z "$name" ]] && name=$(ask_name "ss")
@@ -3778,7 +3945,7 @@ create_ss() {
     local expiry acc
     expiry=$(expiry_iso "$days")
     acc=$(jq -n --arg name "$name" --arg pw "$password" --arg exp "$expiry" --arg now "$(today_iso)" \
-        '{protocol:"ss", name:$name, uuid:"", password:$pw, method:"aes-256-gcm", expiry:$exp,
+        '{protocol:"ss", name:$name, uuid:"", password:$pw, method:"aes-128-gcm", expiry:$exp,
           limit_ip:null, flow:"", transport:"ws", status:"active", created_at:$now}')
     state_add_account "$acc"
     apply_xray || { state_del_account "ss" "$name"; error "Gagal menerapkan config — akun dibatalkan."; return 1; }
@@ -4527,6 +4694,11 @@ show_link() {
         echo
         echo "LINK ${proto_label} GRPC"
         echo "$link_grpc"
+    fi
+    # Shadowsocks: seksi MaxDNS hanya bila rantai terbukti lengkap
+    # (unit front + max.pub + upstream 443 + method aes-128-gcm).
+    if [[ "$proto" == "ss" ]]; then
+        maxdns_ss_block "$pw" "$method" "$addr"
     fi
     # VMess/Trojan: cantumkan Nameserver + Public Key + LINK SlowDNS
     # siap import (HC dan 1FTunnel) supaya akun langsung bisa dipakai
@@ -7267,4 +7439,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi
