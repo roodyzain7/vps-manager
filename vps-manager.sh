@@ -39,7 +39,15 @@ readonly BACKUP_DIR="${STATE_DIR}/backups"
 readonly SSL_DIR="${STATE_DIR}/ssl"
 readonly LOG_FILE="${VPS_MANAGER_LOG_FILE:-/var/log/vps-manager.log}"
 readonly XRAY_CONFIG="${VPS_MANAGER_XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
-readonly XRAY_BIN="/usr/local/bin/xray"
+readonly XRAY_BIN="${VPS_MANAGER_XRAY_BIN:-/usr/local/bin/xray}"
+readonly SYSTEMD_DIR="${VPS_MANAGER_SYSTEMD_DIR:-/etc/systemd/system}"
+# Core PIN (keputusan Saitama 30 Des 2026): xray.bin 26.11.9
+# DeemXray SHA d88491a1, bahan yang sama dengan panel/terminal
+# (bundel noobzvpns xray-core, bukan bundel dobel di repo ini).
+# Core resmi tanpa pin tidak dipasang lagi; naik core hanya atas
+# perintah + tes HP custom payload, lalu pin ini diganti manual.
+readonly XRAY_CORE_PIN_SHA="d88491a13c49aa8a9c661c7232bc90de017775684d0f32ef56822a9a5c02c778"
+readonly XRAY_CORE_BASE="${VPS_MANAGER_XRAY_CORE_BASE:-https://raw.githubusercontent.com/roodyzain7/noobzvpns/master/xray-core}"
 readonly NGINX_CONF="/etc/nginx/conf.d/vps-manager.conf"
 readonly CRON_FILE="/etc/cron.d/vps-manager"
 readonly INSTALL_BIN="/usr/local/bin/vps-manager"
@@ -122,6 +130,7 @@ readonly SURYA_PUBKEY_FILE="/root/slowdns-surya/server.pub"
 readonly SLOWDNS_FRONT_UNIT="${VPS_MANAGER_SLOWDNS_FRONT_UNIT:-/etc/systemd/system/slowdns-1ftunnel.service}"
 # File domain DNSTT (fallback pola ROODYZAIN /etc/xray/dnstt-domain).
 readonly DNSTT_DOMAIN_FILE="${VPS_MANAGER_DNSTT_DOMAIN_FILE:-/etc/xray/dnstt-domain}"
+readonly DNSTT_ALIAS_DOMAIN_FILE="${VPS_MANAGER_DNSTT_ALIAS_DOMAIN_FILE:-/etc/xray/dnstt-alias-domain}"
 readonly OVPN_DIR="/etc/openvpn/server"
 readonly OVPN_WS_DIR="/opt/ws-ovpn"
 
@@ -548,6 +557,22 @@ dnstt_domain() {
     printf '%s' "$d"
 }
 
+dnstt_alias_domain() {
+    # Alias standar DNSTT :5354 (dnstt.<domain> + dnstt-<domain>):
+    # pasangan front :5354 -> file -> state -> config alias lama.
+    local d=""
+    d=$(slowdns_front_pair_domain 5354)
+    [[ -z "$d" && -s "$DNSTT_ALIAS_DOMAIN_FILE" ]] && d=$(head -n 1 "$DNSTT_ALIAS_DOMAIN_FILE" 2>/dev/null | tr -d '[:space:]')
+    [[ -z "$d" && -f "$STATE_FILE" ]] && d=$(state_get '.install.dnstt_alias_domain // ""' 2>/dev/null)
+    if [[ -z "$d" && -f "$XRAY_CONFIG" ]]; then
+        d=$(jq -r '[.inbounds[]? | select(.tag=="vless-dnstt-alias")
+                    | .streamSettings.dnsttSettings.domain // empty] | first // ""' \
+            "$XRAY_CONFIG" 2>/dev/null)
+    fi
+    [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || d=""
+    printf '%s' "$d"
+}
+
 maxdns_chain() {
     # Cetak "<max-domain> <pubkey>" HANYA bila rantai MaxDNS lengkap:
     # flag -max-domain + -max-privkey-file + -max-upstream ...:443 di
@@ -658,11 +683,13 @@ build_xray_config() {
         | {password: .password, method: (.method // "aes-256-gcm"), email: .name}]' "$STATE_FILE")
     # Client DNSTT: akun VLESS aktif yang sama, TANPA flow (flow hanya
     # TCP/REALITY; di transport dnstt flow membuat client ditolak).
-    local vless_dnstt_clients dnstt_dom dnstt_on=0
+    local vless_dnstt_clients dnstt_dom dnstt_on=0 dnstt_alias_dom dnstt_alias_on=0
     vless_dnstt_clients=$(jq -c --argjson now "$now_epoch" '[.accounts[] | select(.protocol=="vless" and .status=="active" and ((.trial_until // 9999999999) > $now))
         | {id: .uuid, email: .name}]' "$STATE_FILE")
     dnstt_dom=$(dnstt_domain)
     [[ -n "$dnstt_dom" ]] && dnstt_on=1
+    dnstt_alias_dom=$(dnstt_alias_domain)
+    [[ -n "$dnstt_alias_dom" && "$dnstt_alias_dom" != "$dnstt_dom" ]] && dnstt_alias_on=1
 
     mkdir -p "$(dirname "$XRAY_CONFIG")"
     jq -n \
@@ -673,6 +700,8 @@ build_xray_config() {
         --argjson vless_dnstt "$vless_dnstt_clients" \
         --argjson dnstt_on "$dnstt_on" \
         --arg dnstt_domain "$dnstt_dom" \
+        --argjson dnstt_alias_on "$dnstt_alias_on" \
+        --arg dnstt_alias_domain "$dnstt_alias_dom" \
         --arg mode "$mode" \
         --arg vmess_path "$vmess_path" \
         --arg vless_path "$vless_path" \
@@ -798,6 +827,14 @@ build_xray_config() {
                sniffing: {enabled: true, destOverride: ["http", "tls"]},
                tag: "vless-dnstt"}
             ] else [] end)
+            + (if $dnstt_alias_on == 1 then [
+              {port: 5354, listen: "127.0.0.1", protocol: "vless",
+               settings: {clients: $vless_dnstt, decryption: "none"},
+               streamSettings: {network: "dnstt",
+                 dnsttSettings: {domain: $dnstt_alias_domain, transport: "udp"}},
+               sniffing: {enabled: true, destOverride: ["http", "tls"]},
+               tag: "vless-dnstt-alias"}
+            ] else [] end)
           ),
           outbounds: [
             {protocol: "freedom", tag: "direct"},
@@ -820,7 +857,16 @@ build_xray_config() {
     # Validasi struktur JSON sebelum dipakai.
     jq empty "$tmp_cfg" || { error "Config Xray hasil build bukan JSON valid."; rm -f "$tmp_cfg"; return 1; }
     mv "$tmp_cfg" "$XRAY_CONFIG"
-    chmod 644 "$XRAY_CONFIG"
+    # Config berisi UUID/password: 640 grup user service Xray
+    # (nobody unit resmi), bukan 644. Root = 600.
+    local xray_user
+    xray_user=$(xray_service_user)
+    if [[ "$xray_user" != "root" ]] && id "$xray_user" >/dev/null 2>&1; then
+        chgrp "$xray_user" "$XRAY_CONFIG" 2>/dev/null || true
+        chmod 640 "$XRAY_CONFIG"
+    else
+        chmod 600 "$XRAY_CONFIG"
+    fi
     info "Config Xray dibangun dari state.json (${XRAY_CONFIG})"
 }
 
@@ -852,10 +898,16 @@ show_xray_failure() {
 # (status=23, "open /var/log/xray/access.log: permission denied").
 # Direproduksi & diverifikasi dengan Xray 26.11.9 asli: sebagai nobody +
 # /var/log/xray milik root -> exit 23; setelah chown ke nobody -> jalan.
+xray_service_user() {
+    local u="${VPS_MANAGER_XRAY_USER:-}"
+    [[ -z "$u" ]] && u=$(systemctl show -p User --value xray 2>/dev/null || true)
+    [[ -z "$u" ]] && u="nobody"
+    printf '%s' "$u"
+}
+
 ensure_xray_logdir() {
     local xray_user
-    xray_user=$(systemctl show -p User --value xray 2>/dev/null || true)
-    [[ -z "$xray_user" ]] && xray_user="nobody"
+    xray_user=$(xray_service_user)
     mkdir -p /var/log/xray
     if [[ "$xray_user" != "root" ]]; then
         chown "$xray_user" /var/log/xray 2>/dev/null || chmod 777 /var/log/xray 2>/dev/null || true
@@ -864,8 +916,11 @@ ensure_xray_logdir() {
 }
 
 apply_xray() {
-    build_xray_config || return 1
+    # Backup WAJIB sebelum build: build_xray_config langsung menimpa
+    # $XRAY_CONFIG, backup sesudahnya menyalin config BARU sehingga
+    # rollback mengembalikan config rusak yang sama (audit 30 Des 2026).
     backup_config
+    build_xray_config || return 1
     if [[ ! -x "$XRAY_BIN" ]]; then
         error "Binary Xray tidak ditemukan di ${XRAY_BIN}. Jalankan menu 1 (Install) dulu."
         return 1
@@ -937,13 +992,82 @@ setup_ufw() {
 # Install Xray-core resmi
 # -----------------------------------------------------------------------------
 install_xray() {
-    if [[ -x "$XRAY_BIN" ]]; then
-        info "Xray sudah terpasang: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+    # Core PIN d88491a1 dari bahan noobzvpns (sama panel/terminal).
+    # Existing beda SHA diganti pin (backup dulu); unduhan gagal/
+    # SHA beda = gagal keras, TIDAK fallback Xray resmi tanpa pin
+    # (dulu curl gagal pun bash -c "" exit 0 = sukses palsu, dan
+    # core resmi menolak transport dnstt/alias + payload).
+    local have=""
+    [[ -x "$XRAY_BIN" ]] && have=$(sha256sum "$XRAY_BIN" 2>/dev/null | awk '{print $1}')
+    if [[ "$have" == "$XRAY_CORE_PIN_SHA" ]]; then
+        info "Core Xray pin sudah terpasang: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
     else
-        info "Menginstall Xray-core resmi (script XTLS)..."
-        # Script resmi: https://github.com/XTLS/Xray-install
-        bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
-        info "Xray terpasang: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+        info "Menginstall core Xray pin 26.11.9 (SHA d88491a1) dari bahan noobzvpns..."
+        local tmpdir p ok=1
+        tmpdir=$(mktemp -d /tmp/rz-xray-core-XXXXXX) || { error "Gagal buat folder unduh core."; return 1; }
+        : > "$tmpdir/xray.gz.b64"
+        for p in 1 2 3 4 5 6 7 8; do
+            curl -fsSL --max-time 120 -o "$tmpdir/part$p" \
+                "$XRAY_CORE_BASE/xray.gz.b64.part$p" 2>/dev/null || ok=0
+            cat "$tmpdir/part$p" >> "$tmpdir/xray.gz.b64" 2>/dev/null || ok=0
+        done
+        if [[ "$ok" != "1" ]] \
+            || ! base64 -d "$tmpdir/xray.gz.b64" 2>/dev/null | gzip -dc > "$tmpdir/xray" 2>/dev/null \
+            || [[ ! -s "$tmpdir/xray" ]]; then
+            error "Unduh/rakit core Xray pin gagal — core lama dipertahankan, instalasi berhenti."
+            rm -rf "$tmpdir"; return 1
+        fi
+        if [[ "$(sha256sum "$tmpdir/xray" | awk '{print $1}')" != "$XRAY_CORE_PIN_SHA" ]]; then
+            error "SHA core Xray hasil rakitan BUKAN pin d88491a1 — ditolak, core lama dipertahankan."
+            rm -rf "$tmpdir"; return 1
+        fi
+        chmod 755 "$tmpdir/xray"
+        mkdir -p /var/log/xray
+        if [[ -f "$XRAY_CONFIG" ]] \
+            && ! "$tmpdir/xray" run -test -config "$XRAY_CONFIG" >/dev/null 2>&1; then
+            error "Core pin gagal tes config $XRAY_CONFIG — core lama dipertahankan."
+            rm -rf "$tmpdir"; return 1
+        fi
+        mkdir -p "$(dirname "$XRAY_BIN")"
+        if [[ -e "$XRAY_BIN" ]]; then
+            cp -a "$XRAY_BIN" "$XRAY_BIN.bak-pin-$(date +%Y%m%d%H%M%S)" \
+                || { error "Gagal backup core lama."; rm -rf "$tmpdir"; return 1; }
+        fi
+        local tmpbin
+        tmpbin=$(mktemp "$(dirname "$XRAY_BIN")/.rz-xray.XXXXXX") || { rm -rf "$tmpdir"; return 1; }
+        install -m 755 "$tmpdir/xray" "$tmpbin" && mv -f "$tmpbin" "$XRAY_BIN" \
+            || { error "Gagal pasang core pin ke $XRAY_BIN."; rm -f "$tmpbin"; rm -rf "$tmpdir"; return 1; }
+        rm -rf "$tmpdir"
+        [[ "$(sha256sum "$XRAY_BIN" | awk '{print $1}')" == "$XRAY_CORE_PIN_SHA" ]] \
+            || { error "SHA core sesudah pasang tidak cocok pin."; return 1; }
+        info "Core Xray pin terpasang: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+    fi
+    # Unit xray bila belum ada (fresh tanpa installer resmi):
+    # User=nobody + CAP_NET_BIND_SERVICE (REALITY 443), config
+    # 640 grup nobody, logdir milik nobody.
+    if [[ ! -f "$SYSTEMD_DIR/xray.service" ]]; then
+        mkdir -p "$SYSTEMD_DIR"
+        cat > "$SYSTEMD_DIR/xray.service" <<EOF
+[Unit]
+Description=Xray Service (ROODYZAIN core pin)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=nobody
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=$XRAY_BIN run -config $XRAY_CONFIG
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        systemctl daemon-reload >/dev/null 2>&1 || true
     fi
     mkdir -p /var/log/xray
     systemctl enable xray >/dev/null 2>&1 || true
@@ -1409,9 +1533,17 @@ EOF
 }
 
 setup_slowdns() {
-    # Pasang SlowDNS standalone (binary baru): binary + kunci + service +
+    # Pasang SlowDNS standalone HC-only: binary + kunci + service +
     # sslh + inbound Xray VLESS TCP 10086. Domain tunnel: slow.<domain>.
     # Forward: SlowDNS -> sslh 127.0.0.1:2222 -> SSH 22 / VLESS 10086.
+    # Front gabungan ROODYZAIN (1FTunnel/HC/Surya/DNSTT/MaxDNS, sg1)
+    # TIDAK boleh ditimpa jalur HC-only ini: UDP 53 bentrok dan
+    # DNSTT/MaxDNS hilang. Front dipasang dari bahan terminal
+    # ROODYZAIN (install-slowdns-1ftunnel), bukan bundel dobel.
+    if [[ -f "$SLOWDNS_FRONT_UNIT" && -z "${VPS_MANAGER_FORCE_HC_ONLY:-}" ]]; then
+        error "Front SlowDNS gabungan sudah ada ($SLOWDNS_FRONT_UNIT) — setup HC-only dibatalkan supaya DNSTT/MaxDNS/front tidak rusak. Pasang/perbaiki front dari bahan terminal ROODYZAIN (install-slowdns-1ftunnel)."
+        return 1
+    fi
     local domain vps_ip
     domain=$(slowdns_domain)
     [[ -n "$domain" ]] || { error "Domain utama belum ada di state — install vps-manager dulu (mode Domain)."; return 1; }
@@ -1429,19 +1561,19 @@ setup_slowdns() {
     [[ -n "$bind_ip" ]] || bind_ip="0.0.0.0"
     iface=$(ip -o -4 address show to "$bind_ip/32" 2>/dev/null | awk '{print $2}' | head -1)
     [[ -n "$iface" ]] || iface="eth0"
-    # Buffer UDP besar (biar paket DNS tidak drop saat ramai; default
-    # sistem cuma 208KB). MTU dnstt sudah optimal (default 1232).
+    # Buffer UDP cap 416KB (212992, tes HP 22 Des 2026; 4MB bikin
+    # bufferbloat/RTO). BBR+fq tetap. MTU front sg1 800 adalah
+    # pengecualian tertulis khusus sg1 (RTO), server lain 1232 —
+    # jalur HC-only ini tidak mengatur MTU front gabungan.
     cat > /etc/sysctl.d/99-roodyzain-slowdns.conf <<'EOF'
-# SlowDNS: buffer UDP besar supaya paket DNS tidak drop saat ramai.
-# BBR + fq disamakan dengan ROODYZAIN (233/182) — 14 Des 2026 sg1
-# dipasang live, file ini membuatnya permanen saat install ulang.
+# SlowDNS: buffer UDP cap 212992 (ss rb/tb 425984 = 416KB).
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
-net.core.rmem_max = 4194304
-net.core.wmem_max = 4194304
-net.core.rmem_default = 262144
-net.core.wmem_default = 262144
-net.ipv4.udp_mem = 4096 16384 33554432
+net.core.rmem_max = 212992
+net.core.wmem_max = 212992
+net.core.rmem_default = 212992
+net.core.wmem_default = 212992
+net.netfilter.nf_conntrack_max = 262144
 EOF
     sysctl -p /etc/sysctl.d/99-roodyzain-slowdns.conf 2>/dev/null || true
     # Matikan + nonaktifkan service lama (dnstt-server) bila ada,
@@ -3580,7 +3712,7 @@ do_install() {
     cur_mode=$(state_get '.install.mode // ""')
 
     check_deps
-    install_xray
+    install_xray || return 1
     ensure_xray_logdir
 
     # Pilih mode bila belum diberikan.
@@ -3693,6 +3825,15 @@ do_install() {
     setup_ohp || true
     apply_xray || return 1
     echo
+    # Fresh vps-manager saja TIDAK memasang front gabungan/
+    # DNSTT/MaxDNS: jangan klaim lengkap. Bahan front dari
+    # terminal ROODYZAIN yang sama (bukan bundel dobel di repo
+    # ini); MTU 800 pengecualian tertulis khusus sg1.
+    if [[ ! -f "$SLOWDNS_FRONT_UNIT" ]]; then
+        warn "BELUM LENGKAP: front SlowDNS gabungan + DNSTT/alias + MaxDNS belum terpasang dari vps-manager saja. Pasang dari bahan terminal ROODYZAIN (install-slowdns-1ftunnel), buat record NS nameserver-nya, lalu tes HP. Khusus sg1: MTU front wajib 800 (pengecualian RTO sg1, server lain 1232)."
+    elif [[ -z "$(dnstt_domain)" || -z "$(dnstt_alias_domain)" ]] || ! maxdns_chain >/dev/null; then
+        warn "BELUM LENGKAP: front ada tapi rantai DNSTT/alias/MaxDNS belum lengkap (cek pasangan -dnstt-domain :5353/:5354 + flag -max-* di $SLOWDNS_FRONT_UNIT). Perbaiki dari bahan terminal ROODYZAIN, lalu tes HP. Khusus sg1: MTU front wajib 800."
+    fi
     info "Instalasi selesai — mode: ${mode}"
     if [[ "$mode" == "domain" ]]; then
         info "Domain: ${domain} | WS: VMess $(state_get '.install.ws_paths.vmess'), VLESS $(state_get '.install.ws_paths.vless'), Trojan $(state_get '.install.ws_paths.trojan')"
@@ -4370,12 +4511,12 @@ show_vless_diamond() {
         echo "$link_reality"
         osc52_copy "$link_reality" >/dev/null 2>&1 || true
     else
-        link_ws="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=ws&host=${addr}&path=${vless_path}#${name}"
+        link_ws="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&alpn=http/1.1&type=ws&host=${addr}&path=${vless_path}#${name}"
         link_nontls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=ws&host=${addr}&path=${vless_path}#${name}"
-        link_grpc="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=grpc&serviceName=vless-grpc&mode=gun#${name}"
-        link_hu="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=httpupgrade&path=%2Fvless-httpupgrade#VLESS-HTTPUpgrade-${name}"
+        link_grpc="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&alpn=h2&type=grpc&serviceName=vless-grpc&mode=gun#${name}"
+        link_hu="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&alpn=http/1.1&type=httpupgrade&path=%2Fvless-httpupgrade#VLESS-HTTPUpgrade-${name}"
         link_hu_ntls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=httpupgrade&path=%2Fvless-httpupgrade#VLESS-HTTPUpgrade-${name}"
-        link_xh="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&type=xhttp&mode=auto&path=%2Fvless-xhttp#VLESS-XHTTP-${name}"
+        link_xh="vless://${uuid}@${addr}:443?encryption=none&security=tls&sni=${addr}&alpn=h2,http/1.1&type=xhttp&mode=auto&path=%2Fvless-xhttp#VLESS-XHTTP-${name}"
         link_xh_ntls="vless://${uuid}@${addr}:80?encryption=none&security=none&type=xhttp&mode=auto&path=%2Fvless-xhttp#VLESS-XHTTP-${name}"
         echo "$sep"
         echo "      XRAY/VLESS"
@@ -4438,10 +4579,24 @@ show_vless_diamond() {
         echo " VLESS SLOWDNS"
         echo "$sep"
         echo "vless://${uuid}@${addr}:443?encryption=none&security=none&type=tcp#${name}-slowdns"
-        echo "$sep"
-        echo " VLESS DNSTT"
-        echo "$sep"
-        echo "dnstt://${uuid}@${addr}:53?protocol=vless&domain=${domain}&dns=1.1.1.1%3A53&qtype=NULL&transport=udp&utls=none#${name}-DNSTT"
+        # DNSTT DeemXray: domain pasangan front :5353 + qtype CAA,
+        # BUKAN nameserver HC slow.<domain>/NULL di atas (audit
+        # 30 Des 2026 — link lama menunjuk NS HC, tidak connect).
+        local dnstt_dom dnstt_alias_dom
+        dnstt_dom=$(dnstt_domain)
+        if [[ -n "$dnstt_dom" ]]; then
+            echo "$sep"
+            echo " VLESS DNSTT"
+            echo "$sep"
+            echo "dnstt://${uuid}@${addr}:53?protocol=vless&domain=${dnstt_dom}&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#${name}-DNSTT"
+        fi
+        dnstt_alias_dom=$(dnstt_alias_domain)
+        if [[ -n "$dnstt_alias_dom" && "$dnstt_alias_dom" != "$dnstt_dom" ]]; then
+            echo "$sep"
+            echo " VLESS DNSTT ALIAS"
+            echo "$sep"
+            echo "dnstt://${uuid}@${addr}:53?protocol=vless&domain=${dnstt_alias_dom}&dns=1.1.1.1%3A53&qtype=CAA&transport=udp&utls=none#${name}-DNSTT"
+        fi
     fi
     # SLOWDNS 1FTUNNEL (bila terpasang) — VLESS lewat x1ft (-xray-route
     # langsung ke inbound; ns1ft lewat mux merusak header VLESS).
@@ -4575,9 +4730,9 @@ show_link() {
             pw=$(jq -r --arg n "$name" '.accounts[] | select(.protocol=="trojan" and .name==$n) | .password' "$STATE_FILE")
             trojan_path=$(state_get '.install.ws_paths.trojan // "/trojan"')
             if [[ "$mode" == "domain" ]]; then
-                link="trojan://${pw}@${addr}:443?security=tls&type=ws&host=${addr}&path=${trojan_path}#${name}"
+                link="trojan://${pw}@${addr}:443?security=tls&sni=${addr}&alpn=http/1.1&type=ws&host=${addr}&path=${trojan_path}#${name}"
                 link_nontls="trojan://${pw}@${addr}:80?security=none&type=ws&host=${addr}&path=${trojan_path}#${name}-nontls"
-                link_grpc="trojan://${pw}@${addr}:443?security=tls&type=grpc&serviceName=trojan-grpc&sni=${addr}#${name}-grpc"
+                link_grpc="trojan://${pw}@${addr}:443?security=tls&type=grpc&serviceName=trojan-grpc&sni=${addr}&alpn=h2#${name}-grpc"
             else
                 # Mode reality: Trojan lewat WS 10003 tanpa TLS (port dibuka UFW bila perlu).
                 link="trojan://${pw}@${addr}:10003?security=none&type=ws&path=${trojan_path}#${name}"
