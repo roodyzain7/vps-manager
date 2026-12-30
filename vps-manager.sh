@@ -5978,6 +5978,15 @@ listen hub_xray
     acl is_vless_ws path_beg /vless
     acl is_trojan_ws path_beg /trojan
     acl is_ss_ws path /ss
+    acl is_xhttp_method method PATCH POST PUT DELETE
+    acl is_hu_suffix path_reg ^/(vless|vmess|trojan)-httpupgrade/.+
+    # DeemXray mengirim XHTTP (PATCH/POST uplink, GET downlink
+    # ber-suffix sesi) ke path HTTPUpgrade: tulis ulang ke path
+    # XHTTP supaya use_backend di bawah memilih inbound XHTTP.
+    # GET persis + Upgrade websocket tetap HTTPUpgrade.
+    http-request set-path %[path,regsub(^/vless-httpupgrade,/vless-xhttp)] if is_vless_hu is_xhttp_method || is_vless_hu is_hu_suffix
+    http-request set-path %[path,regsub(^/vmess-httpupgrade,/vmess-xhttp)] if is_vmess_hu is_xhttp_method || is_vmess_hu is_hu_suffix
+    http-request set-path %[path,regsub(^/trojan-httpupgrade,/trojan-xhttp)] if is_trojan_hu is_xhttp_method || is_trojan_hu is_hu_suffix
     acl is_vmess_grpc path_beg /vmess-grpc
     acl is_vless_grpc path_beg /vless-grpc
     acl is_trojan_grpc path_beg /trojan-grpc
