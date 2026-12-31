@@ -1237,6 +1237,7 @@ write_nginx_conf() {
 server {
     listen 127.0.0.1:${NGINX_INTERNAL_PORT};
     server_name ${domain};
+    proxy_socket_keepalive on;
     location /.well-known/acme-challenge/ { root /var/www/html; }
     location ${vmess_path} {
         proxy_pass http://127.0.0.1:${PORT_VMESS_WS};
@@ -6028,6 +6029,9 @@ write_haproxy_conf() {
     cat > /etc/haproxy/haproxy.cfg <<HAPROXYEOF
 global
     log /dev/log local0
+    tune.bufsize 65536
+    # bufsize 64KB: default 16KB terlalu kecil, 1MB/koneksi bikin
+    # antrean di server ramai (182, 31 Des 2026).
     maxconn 1024
     # maxconn 1024 (bukan 4096): HAProxy butuh ~2*maxconn + jumlah listener
     # (~790, karena rentang 222-442 + 444-1000) FD. Dengan 4096 butuh ~9005 FD
@@ -6134,7 +6138,21 @@ listen hub_xray
     acl is_trojan_ws path_beg /trojan
     acl is_ss_ws path /ss
     acl is_xhttp_method method PATCH POST PUT DELETE
+    acl is_custom_method method PATCH POST PUT DELETE OPTIONS
+    acl is_upgrade hdr(Upgrade) -m found
+    acl is_vless_hu_exact path /vless-httpupgrade
+    acl is_vmess_hu_exact path /vmess-httpupgrade
+    acl is_trojan_hu_exact path /trojan-httpupgrade
     acl is_hu_suffix path_reg ^/(vless|vmess|trojan)-httpupgrade/.+
+    # Custom payload DeemXray (PATCH/POST/... + Upgrade + prefix
+    # fake-response) di path HTTPUpgrade persis: transport
+    # HTTPUpgrade tidak bisa melewati prefix itu, arahkan ke
+    # inbound WS protokol yang sama + method GET (core WS yang
+    # menanganinya). HARUS sebelum rewrite XHTTP di bawah.
+    http-request set-path /vless if is_vless_hu_exact is_custom_method is_upgrade
+    http-request set-path /vmess if is_vmess_hu_exact is_custom_method is_upgrade
+    http-request set-path /trojan if is_trojan_hu_exact is_custom_method is_upgrade
+    http-request set-method GET if is_custom_method is_upgrade { path /vless /vmess /trojan }
     # DeemXray mengirim XHTTP (PATCH/POST uplink, GET downlink
     # ber-suffix sesi) ke path HTTPUpgrade: tulis ulang ke path
     # XHTTP supaya use_backend di bawah memilih inbound XHTTP.
