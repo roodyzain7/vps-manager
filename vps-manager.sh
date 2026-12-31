@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
 # vps-manager.sh — Pengelola akun SSH, VMess, VLESS, dan Trojan di VPS Linux
-# Menggunakan Xray-core resmi. Untuk administrasi server sendiri (legal).
+# Menggunakan core Xray sendiri ROODYZAIN 26.12.22 (pin SHA d88491a1,
+# BUKAN Xray-core resmi). Untuk administrasi server sendiri (legal).
 #
 # Cara pakai:
 #   Menu interaktif : bash vps-manager.sh
@@ -33,22 +34,28 @@ set -Eeuo pipefail
 # Konstanta & global
 # -----------------------------------------------------------------------------
 readonly SCRIPT_NAME="vps-manager"
-readonly STATE_DIR="/etc/vps-manager"
+readonly STATE_DIR="${VPS_MANAGER_STATE_DIR:-/etc/vps-manager}"
 readonly STATE_FILE="${VPS_MANAGER_STATE_FILE:-${STATE_DIR}/state.json}"
-readonly BACKUP_DIR="${STATE_DIR}/backups"
-readonly SSL_DIR="${STATE_DIR}/ssl"
+readonly BACKUP_DIR="${VPS_MANAGER_BACKUP_DIR:-${STATE_DIR}/backups}"
+readonly SSL_DIR="${VPS_MANAGER_SSL_DIR:-${STATE_DIR}/ssl}"
 readonly LOG_FILE="${VPS_MANAGER_LOG_FILE:-/var/log/vps-manager.log}"
 readonly XRAY_CONFIG="${VPS_MANAGER_XRAY_CONFIG:-/usr/local/etc/xray/config.json}"
 readonly XRAY_BIN="${VPS_MANAGER_XRAY_BIN:-/usr/local/bin/xray}"
 readonly SYSTEMD_DIR="${VPS_MANAGER_SYSTEMD_DIR:-/etc/systemd/system}"
-# Core PIN (keputusan Saitama 30 Des 2026): xray.bin 26.11.9
-# DeemXray SHA d88491a1, bahan yang sama dengan panel/terminal
+# Core PIN (keputusan Saitama 30 Des 2026): core SENDIRI ROODYZAIN
+# 26.12.22 SHA d88491a1, bahan yang sama dengan panel/terminal
 # (bundel noobzvpns xray-core, bukan bundel dobel di repo ini).
-# Core resmi tanpa pin tidak dipasang lagi; naik core hanya atas
-# perintah + tes HP custom payload, lalu pin ini diganti manual.
+# BUKAN Xray-core resmi dan BUKAN xray.bin DeemXray. Core resmi
+# tanpa pin tidak dipasang lagi; naik core hanya atas perintah +
+# tes HP custom payload, lalu pin ini diganti manual.
 readonly XRAY_CORE_PIN_SHA="d88491a13c49aa8a9c661c7232bc90de017775684d0f32ef56822a9a5c02c778"
+readonly XRAY_CORE_LABEL="core sendiri ROODYZAIN 26.12.22 (pin SHA d88491a1)"
 readonly XRAY_CORE_BASE="${VPS_MANAGER_XRAY_CORE_BASE:-https://raw.githubusercontent.com/roodyzain7/noobzvpns/master/xray-core}"
-readonly NGINX_CONF="/etc/nginx/conf.d/vps-manager.conf"
+readonly NGINX_CONF="${VPS_MANAGER_NGINX_CONF:-/etc/nginx/conf.d/vps-manager.conf}"
+readonly NGINX_CONF_D_DIR="${VPS_MANAGER_NGINX_CONF_D_DIR:-/etc/nginx/conf.d}"
+readonly NGINX_SITES_ENABLED_DIR="${VPS_MANAGER_NGINX_SITES_ENABLED_DIR:-/etc/nginx/sites-enabled}"
+readonly HAPROXY_CONF="${VPS_MANAGER_HAPROXY_CONF:-/etc/haproxy/haproxy.cfg}"
+readonly OS_RELEASE_FILE="${VPS_MANAGER_OS_RELEASE:-/etc/os-release}"
 readonly CRON_FILE="/etc/cron.d/vps-manager"
 readonly INSTALL_BIN="/usr/local/bin/vps-manager"
 readonly BOT_DIR="/opt/vps-bot"
@@ -175,6 +182,44 @@ error() { log "ERROR" "$@"; printf '%b\n' "${C_RED}[X]${C_RESET} $*" >&2; }
 # Trap error: catat baris & perintah yang gagal, lalu keluar dengan pesan jelas.
 trap 'error "Script gagal di baris ${LINENO} (perintah: ${BASH_COMMAND}). Lihat ${LOG_FILE}."' ERR
 
+# Service yang dihentikan sementara (free_port_or_ask / issue_cert).
+# WAJIB dinyalakan lagi bila proses gagal/terputus: trap EXIT di bawah
+# me-restore-nya. Instalasi yang sukses TIDAK me-restore layanan asing
+# lama (port 80/443 kini milik HAProxy/Nginx sendiri) — do_install
+# menandai INSTALL_SUCCEEDED=1 hanya sesudah semua komponen wajib lolos.
+declare -a STOPPED_SERVICES=()
+declare -a INSTALL_FAILURES=()
+INSTALL_SUCCEEDED=0
+register_stopped_service() { # $1=unit — catat sekali saja
+    local svc="$1" x
+    for x in "${STOPPED_SERVICES[@]:-}"; do [[ "$x" == "$svc" ]] && return 0; done
+    STOPPED_SERVICES+=("$svc")
+}
+restore_stopped_services() {
+    local svc
+    for svc in "${STOPPED_SERVICES[@]:-}"; do
+        [[ -n "$svc" ]] || continue
+        if systemctl start "$svc" 2>/dev/null; then
+            info "Service yang tadi dihentikan dinyalakan lagi: ${svc}"
+        else
+            warn "Gagal menyalakan lagi service ${svc} — cek: systemctl status ${svc}"
+        fi
+    done
+    STOPPED_SERVICES=()
+}
+_on_exit_restore() {
+    local rc=$?
+    trap - EXIT INT TERM
+    if (( rc != 0 && INSTALL_SUCCEEDED == 0 && ${#STOPPED_SERVICES[@]} > 0 )); then
+        warn "Proses gagal/terputus (exit ${rc}) — menyalakan lagi service yang dihentikan: ${STOPPED_SERVICES[*]}"
+        restore_stopped_services
+    fi
+    exit "$rc"
+}
+trap _on_exit_restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # -----------------------------------------------------------------------------
 # Cek dasar
 # -----------------------------------------------------------------------------
@@ -185,17 +230,58 @@ require_root() {
     fi
 }
 
+os_id_version() {
+    # Cetak "<id>-<version_id>" dari os-release (tanpa source file-nya).
+    [[ -f "$OS_RELEASE_FILE" ]] || return 1
+    local id ver
+    id=$(sed -n 's/^ID=//p' "$OS_RELEASE_FILE" | head -n 1 | tr -d '"')
+    ver=$(sed -n 's/^VERSION_ID=//p' "$OS_RELEASE_FILE" | head -n 1 | tr -d '"')
+    [[ -n "$id" && -n "$ver" ]] || return 1
+    printf '%s-%s' "$id" "$ver"
+}
+os_supported() { # HANYA tiga ini yang didukung ROODYZAIN.
+    case "$(os_id_version 2>/dev/null)" in
+        ubuntu-20.04|ubuntu-22.04|debian-12) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 check_os() {
-    # Target: Ubuntu 22.04/24.04 atau Debian 12. Distro lain: peringatan, lanjut.
-    if [[ -f /etc/os-release ]]; then
-        # shellcheck disable=SC1091
-        . /etc/os-release
-        case "${ID:-}-${VERSION_ID:-}" in
-            ubuntu-22.04|ubuntu-24.04|debian-12) info "OS terdeteksi: ${PRETTY_NAME:-$ID $VERSION_ID}" ;;
-            *) warn "OS ${PRETTY_NAME:-tidak dikenal} belum teruji — lanjut dengan risiko sendiri." ;;
-        esac
+    # Menu/perintah non-install: peringatan saja (server lama tetap bisa
+    # dikelola akunnya). Gate KERAS hanya untuk --install (di bawah).
+    local osv pretty
+    osv=$(os_id_version 2>/dev/null || echo "tidak-dikenal")
+    pretty=$(sed -n 's/^PRETTY_NAME=//p' "$OS_RELEASE_FILE" 2>/dev/null | head -n 1 | tr -d '"')
+    if os_supported; then
+        info "OS terdeteksi: ${pretty:-$osv} (didukung)"
     else
-        warn "File /etc/os-release tidak ditemukan — tidak bisa memastikan OS."
+        warn "OS ${pretty:-$osv} TIDAK didukung (hanya Ubuntu 20.04, Ubuntu 22.04, Debian 12) — --install akan ditolak."
+    fi
+}
+check_os_install() {
+    # Gate keras --install: di luar ubuntu-20.04|ubuntu-22.04|debian-12
+    # instalasi BERHENTI sebelum menyentuh apa pun (bukan peringatan lanjut).
+    local osv
+    osv=$(os_id_version 2>/dev/null || echo "tidak-dikenal")
+    if os_supported; then
+        info "OS ${osv} didukung untuk instalasi."
+        return 0
+    fi
+    error "OS ${osv} TIDAK didukung. Instalasi hanya untuk Ubuntu 20.04, Ubuntu 22.04, atau Debian 12 — berhenti, tidak ada yang diubah."
+    return 1
+}
+core_label() {
+    # Label core yang jujur: versi dari binary + pin sendiri + SHA nyata.
+    if [[ ! -x "$XRAY_BIN" ]]; then
+        printf 'belum terpasang (target: %s)' "$XRAY_CORE_LABEL"
+        return 0
+    fi
+    local ver sha
+    ver=$("$XRAY_BIN" version 2>/dev/null | head -n 1)
+    sha=$(sha256sum "$XRAY_BIN" 2>/dev/null | awk '{print $1}')
+    if [[ "$sha" == "$XRAY_CORE_PIN_SHA" ]]; then
+        printf '%s — %s, SHA terverifikasi' "${ver:-Xray}" "$XRAY_CORE_LABEL"
+    else
+        printf '%s — BUKAN pin (SHA %s, target %s)' "${ver:-Xray}" "${sha:0:8}" "$XRAY_CORE_LABEL"
     fi
 }
 
@@ -267,7 +353,7 @@ check_deps() {
         fix_dns
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq || { warn "apt-get update gagal — coba lagi setelah fix DNS."; apt-get update -qq || true; }
-        apt-get install -y -qq "${missing[@]}"
+        apt-get install -y -qq "${missing[@]}" || { error "apt-get install dependensi gagal: ${missing[*]}"; return 1; }
     fi
     info "Semua dependensi tersedia."
 }
@@ -407,8 +493,8 @@ backup_config() {
     [[ -f "$STATE_FILE" ]] && cp -a "$STATE_FILE" "${BACKUP_DIR}/state.json.${ts}"
     [[ -f "$NGINX_CONF" ]] && cp -a "$NGINX_CONF" "${BACKUP_DIR}/vps-manager.conf.${ts}"
     # Simpan maksimal 10 backup terakhir per jenis, hapus yang lama.
-    ls -t "${BACKUP_DIR}"/config.json.* 2>/dev/null | tail -n +11 | xargs -r rm -f
-    ls -t "${BACKUP_DIR}"/state.json.* 2>/dev/null | tail -n +11 | xargs -r rm -f
+    ls -t "${BACKUP_DIR}"/config.json.* 2>/dev/null | tail -n +11 | xargs -r rm -f || true
+    ls -t "${BACKUP_DIR}"/state.json.* 2>/dev/null | tail -n +11 | xargs -r rm -f || true
     info "Backup tersimpan di ${BACKUP_DIR} (timestamp ${ts})"
 }
 
@@ -454,13 +540,224 @@ port_holder() { # $1=port
     printf '%s' "${prog:-tidak-dikenal}/${pid:-?}"
 }
 
+
+# -----------------------------------------------------------------------------
+# Pertahankan config asing (panel PPOB /panel/ dll) saat reinstall/Fixx.
+# write_nginx_conf/write_haproxy_conf TIDAK boleh menghapus location
+# /panel/, location asing lain, atau section HAProxy asing. Yang tidak
+# bisa dipertahankan dengan aman = ABORT sebelum file disentuh (bukan
+# dipindah ke .bak diam-diam), apalagi bila panel-ppob sedang aktif.
+# -----------------------------------------------------------------------------
+panel_ppob_active() { systemctl is-active --quiet panel-ppob 2>/dev/null; }
+
+nginx_foreign_blocks() {
+    # $1=file $2..=path location milik template (selain bawaan di bawah).
+    # Cetak blok asing verbatim: location non-template di dalam server
+    # pertama (termasuk /panel/), directive server-level asing, serta
+    # upstream/map/geo/server tambahan di top-level. Exit 2 = parse gagal,
+    # exit 3 = server tambahan listen 80/443 (bentrok HAProxy, abort).
+    [[ -f "$1" ]] || return 0
+    python3 - "$@" <<'PYEOF'
+import re, sys
+path, known = sys.argv[1], set(sys.argv[2:])
+known |= {"/.well-known/acme-challenge/", "/ss-ws", "/ss", "/ssh-ws",
+          "/ovpn", "/vps-manager.sh", "/", "/__ssh_ws_root"}
+text = open(path, errors="replace").read()
+out_in, out_out, stack, stmt, depth, servers = [], [], [], 0, 0, 0
+i, n = 0, len(text)
+def skip_string(i):
+    q = text[i]; i += 1
+    while i < n:
+        if text[i] == "\\": i += 2; continue
+        if text[i] == q: return i + 1
+        i += 1
+    return i
+while i < n:
+    c = text[i]
+    if c in "\"'":
+        i = skip_string(i); continue
+    if c == "#":
+        j = text.find("\n", i); i = n if j < 0 else j; continue
+    if c == "{":
+        header = text[stmt:i].strip()
+        # Buang komentar/kosong di depan header untuk klasifikasi.
+        header_clean = re.sub(r"(?m)^\s*#.*$", "", header).strip()
+        stack.append((header_clean, stmt, depth))
+        depth += 1; stmt = i + 1
+    elif c == "}":
+        if depth == 0:
+            print("kurung tutup berlebih", file=sys.stderr); sys.exit(2)
+        header, start, dbefore = stack.pop()
+        depth -= 1
+        block = text[start:i+1].strip("\n")
+        words = header.split()
+        if words:
+            kind = words[0]
+            if dbefore == 1 and kind == "location":
+                loc = words[-1] if len(words) > 1 else ""
+                if loc not in known:
+                    out_in.append(block)
+            elif dbefore == 1 and kind == "if":
+                out_in.append(block)
+            elif dbefore == 0 and kind == "server":
+                servers += 1
+                if servers > 1:
+                    if re.search(r"(?m)^\s*listen\s+(\[::\]:)?(80|443)(\s|;)", block):
+                        print("server tambahan listen 80/443", file=sys.stderr); sys.exit(3)
+                    out_out.append(block)
+            elif dbefore == 0 and kind in ("upstream", "map", "geo", "split_clients"):
+                out_out.append(block)
+        stmt = i + 1
+    elif c == ";" and depth <= 1:
+        directive = text[stmt:i+1].strip()
+        clean = re.sub(r"(?m)^\s*#.*$", "", directive).strip()
+        words = clean.split()
+        if depth == 1 and words and words[0] not in (
+                "listen", "server_name", "proxy_socket_keepalive"):
+            out_in.append(directive)
+        stmt = i + 1
+    i += 1
+if depth != 0:
+    print("kurung tidak seimbang", file=sys.stderr); sys.exit(2)
+print("#__VM_FOREIGN_INSIDE__")
+for b in out_in:
+    print(b)
+print("#__VM_FOREIGN_OUTSIDE__")
+for b in out_out:
+    print(b)
+PYEOF
+}
+
+haproxy_foreign_sections() {
+    # $1=file — cetak section HAProxy non-template verbatim (backend panel
+    # dll). Exit 3 bila section asing bind port milik template (80/443/
+    # 9444/8880/8080/2082/2086/2095/55/222-1000/8444): abort, jangan timpa.
+    [[ -f "$1" ]] || return 0
+    python3 - "$1" <<'PYEOF'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+known = {("global",""), ("defaults",""),
+         ("frontend","port80"), ("frontend","port443"), ("frontend","http-in"),
+         ("listen","hub_xray")}
+known_backends = {"ssh_raw","ssh_ws_stunnel","bk_hub","nginx_internal",
+                  "v2ray-vmess","v2ray-vless","v2ray-trojan","ws-epro"}
+known_backends |= {"xray_"+x for x in (
+    "vmess","vless","trojan","ss","vmess_grpc","vless_grpc","trojan_grpc",
+    "ss_grpc","vless_hu","vless_xhttp","vmess_hu","vmess_xhttp",
+    "trojan_hu","trojan_xhttp")}
+hdr = re.compile(r"(?m)^(global|defaults|frontend|backend|listen|peers|"
+                 r"resolvers|mailers|program|http-errors|ring|log-forward|"
+                 r"fcgi-app|cache|crt-store)\b[ \t]*(\S*)[ \t]*$")
+parts, last, cur = [], None, None
+for m in hdr.finditer(text):
+    if cur is not None:
+        parts.append((cur, text[last:m.start()]))
+    cur, last = (m.group(1), m.group(2)), m.start()
+if cur is not None:
+    parts.append((cur, text[last:]))
+our_ports = {80,443,9444,8880,8080,2082,2086,2095,55,8444}
+out = []
+for (kind, name), body in parts:
+    if (kind, name) in known or (kind == "backend" and name in known_backends):
+        continue
+    for bm in re.finditer(r"(?m)^\s*bind\s+\S*?:(\d+)(?:-(\d+))?", body):
+        lo, hi = int(bm.group(1)), int(bm.group(2) or bm.group(1))
+        if any(lo <= p <= hi for p in our_ports) or (lo <= 1000 and hi >= 222):
+            print("section asing %s %s bind port template %d" % (kind, name, lo),
+                  file=sys.stderr); sys.exit(3)
+    out.append(body.rstrip("\n"))
+if out:
+    print("\n# --- dipertahankan dari config sebelumnya (asing/panel) ---")
+    print("\n\n".join(out))
+PYEOF
+}
+
+haproxy_panel_lines() {
+    # Baris acl/use_backend/http-request berbau panel di frontend template
+    # lama — dipertahankan ke frontend baru (sebelum default_backend).
+    [[ -f "$1" ]] || return 0
+    python3 - "$1" <<'PYEOF'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+hdr = re.compile(r"(?m)^(frontend|backend|listen)\b[ \t]*(\S*)")
+seen, out, section = set(), [], ""
+lines = text.splitlines()
+for idx, line in enumerate(lines):
+    m = hdr.match(line)
+    if m:
+        section = m.group(2); continue
+    if section in ("port80", "port443") and "panel" in line.lower() \
+            and re.match(r"\s*(acl|use_backend|http-request)\b", line):
+        s = line.strip()
+        if s not in seen:
+            seen.add(s); out.append("    " + s)
+print("\n".join(out))
+PYEOF
+}
+
+nginx_other_listen_files() {
+    # File nginx lain (bukan milik kita) yang listen 80/443.
+    grep -rlE 'listen[[:space:]]+(\[::\]:)?(80|443)([[:space:]]|;)' \
+        "$NGINX_CONF_D_DIR" "$NGINX_SITES_ENABLED_DIR" 2>/dev/null \
+        | grep -v "^${NGINX_CONF}$" || true
+}
+
+foreign_config_preflight() {
+    # 0 = aman lanjut (config asing bisa dipertahankan / tidak ada).
+    # 1 = ABORT: ada config asing yang akan hilang/bentrok. Tidak ada
+    # file yang diubah di sini.
+    local f others panel_note=""
+    panel_ppob_active && panel_note=" Panel PPOB (panel-ppob) SEDANG AKTIF."
+    # /panel/ di file asing listen 80/443 tidak bisa dipertahankan tanpa
+    # memindahkan file itu -> abort (jangan hapus panel pembeli).
+    others=$(nginx_other_listen_files)
+    for f in $others; do
+        if [[ "$f" == "${NGINX_SITES_ENABLED_DIR}/default" ]] \
+            && ! grep -qE 'location[[:space:]]+[^ {]*/panel' "$f" 2>/dev/null; then
+            continue # site default distro tanpa panel: boleh dihapus
+        fi
+        error "Config Nginx asing masih listen 80/443: ${f} — TIDAK dipindah/dihapus otomatis.${panel_note}"
+        error "Gabungkan location-nya (mis. /panel/) ke ${NGINX_CONF} atau pindahkan listen-nya ke port internal dulu, lalu ulangi. Instalasi berhenti, config lama utuh."
+        return 1
+    done
+    if [[ -f "$NGINX_CONF" ]] && ! nginx_foreign_blocks "$NGINX_CONF" >/dev/null 2>&1; then
+        error "Location/config asing di ${NGINX_CONF} tidak bisa dipertahankan dengan aman (parse gagal/server tambahan 80/443).${panel_note} Berhenti, config lama utuh."
+        return 1
+    fi
+    if [[ -f "$HAPROXY_CONF" ]] && ! haproxy_foreign_sections "$HAPROXY_CONF" >/dev/null 2>&1; then
+        error "Section asing di ${HAPROXY_CONF} bentrok port template / tidak bisa dipertahankan.${panel_note} Berhenti, config lama utuh."
+        return 1
+    fi
+    if panel_ppob_active; then
+        info "Panel PPOB aktif terdeteksi — location /panel/ + config asing nginx/HAProxy akan dipertahankan verbatim, bukan dihapus."
+    fi
+    return 0
+}
+
+unregister_stopped_service() {
+    local svc="$1" x kept=()
+    for x in "${STOPPED_SERVICES[@]:-}"; do
+        [[ -n "$x" && "$x" != "$svc" ]] && kept+=("$x")
+    done
+    STOPPED_SERVICES=("${kept[@]:-}")
+    [[ ${#STOPPED_SERVICES[@]} -eq 1 && -z "${STOPPED_SERVICES[0]:-}" ]] && STOPPED_SERVICES=()
+    return 0
+}
+
 # Bebaskan port untuk ACME/Nginx dengan IZIN user (jangan hard-fail).
-# Penyebab umum di VPS yang sudah pernah di-install VPN lain: V2Ray lama di
-# port 80, Nginx lama, HAProxy, atau Xray lama di 443. Layanan lama itu HARUS
-# berhenti — Nginx baru butuh 80/443 — jadi yang dihentikan TIDAK di-restart
-# lagi setelah install (dijelaskan ke user). SSH (22) tidak pernah disentuh.
+# nginx/haproxy SENDIRI dikenali dan dilewati. Layanan ASING yang
+# dihentikan dicatat di STOPPED_SERVICES: trap EXIT menyalakan lagi
+# bila gagal; bila instalasi sukses penuh ia tetap berhenti (port
+# 80/443 kini milik HAProxy sendiri) dan itu dilaporkan di ringkasan.
+# SSH (22) tidak pernah disentuh.
 # $1=port $2=keterangan -> 0 bila port bebas (atau berhasil dibebaskan).
-declare -a STOPPED_SERVICES=()
+is_own_nginx_haproxy() { # $1=prog — nginx/haproxy yang config-nya milik kita
+    case "$1" in
+        nginx)   [[ -f "$NGINX_CONF" ]] ;;
+        haproxy) [[ -f "$HAPROXY_CONF" ]] && grep -q "hub_xray" "$HAPROXY_CONF" 2>/dev/null ;;
+        *) return 1 ;;
+    esac
+}
 free_port_or_ask() {
     local port="$1" desc="$2" holder="" prog="" pid="" svc=""
     if check_port_free "$port"; then
@@ -468,8 +765,19 @@ free_port_or_ask() {
     fi
     holder=$(port_holder "$port")
     prog="${holder%%/*}"; pid="${holder##*/}"
+    # nginx/haproxy SENDIRI (reinstall): jangan ditanya, jangan di-stop,
+    # apalagi di-disable. issue_cert menghentikan sementara + menyalakan
+    # lagi, write_nginx_conf/setup_haproxy me-restart sesudahnya.
+    if is_own_nginx_haproxy "$prog"; then
+        if [[ "$desc" == *REALITY* ]]; then
+            error "Port ${port} dipegang ${prog} sendiri (mode domain/HAProxy aktif). Mode REALITY butuh 443 penuh — berhenti, ${prog} TIDAK dimatikan otomatis. Pakai mode domain, atau matikan ${prog} manual bila memang pindah REALITY."
+            return 1
+        fi
+        info "Port ${port} (${desc}) dipegang ${prog} sendiri — dilewati (tidak dihentikan; issue_cert/setup yang mengatur restart-nya)."
+        return 0
+    fi
     warn "Port ${port} (${desc}) sedang dipakai oleh: ${holder}."
-    warn "Nginx baru butuh port ini. Layanan lama itu akan DIHENTIKAN (bukan dihapus)."
+    warn "Layanan lama itu akan DIHENTIKAN sementara (tidak dihapus, tidak di-disable; dinyalakan lagi otomatis bila instalasi gagal)."
     local ans=""
     read -r -p "Hentikan ${prog} (pid ${pid}) sementara & lanjut install? [y/N]: " ans
     [[ "${ans:-}" =~ ^[Yy]$ ]] || { error "Instalasi dibatalkan oleh user (port ${port} masih dipakai)."; return 1; }
@@ -479,10 +787,10 @@ free_port_or_ask() {
     esac
     if [[ -n "$svc" ]] && systemctl is-active --quiet "$svc" 2>/dev/null; then
         systemctl stop "$svc" 2>/dev/null || true
-        systemctl disable "$svc" 2>/dev/null || true
-        STOPPED_SERVICES+=("$svc")
+        register_stopped_service "$svc"
     elif [[ "$pid" =~ ^[0-9]+$ ]]; then
         kill "$pid" 2>/dev/null || true
+        warn "Proses ${holder} dimatikan per-pid — tidak ada unit systemd, tidak bisa dinyalakan lagi otomatis."
         sleep 1
     fi
     sleep 1
@@ -491,6 +799,10 @@ free_port_or_ask() {
         return 0
     fi
     error "Port ${port} masih dipakai setelah mencoba menghentikan ${holder}. Cek manual: ss -tlnp | grep :${port}"
+    if [[ -n "$svc" ]]; then
+        systemctl start "$svc" 2>/dev/null || true
+        unregister_stopped_service "$svc"
+    fi
     return 1
 }
 
@@ -516,6 +828,55 @@ slowdns_front_flag() {
     } }' "$SLOWDNS_FRONT_UNIT" 2>/dev/null
 }
 
+slowdns_front_mtu() {
+    # Nilai -mtu di ExecStart unit front gabungan (kosong bila tidak ada).
+    slowdns_front_flag -mtu
+}
+is_sg1() { # $1=domain (boleh kosong) — sg1 = pengecualian MTU 800
+    local d="${1:-}"
+    [[ -z "$d" && -f "$STATE_FILE" ]] && d=$(state_get '.install.domain // ""' 2>/dev/null)
+    [[ "$d" == "sg1.roodyzain.web.id" || "$(hostname 2>/dev/null)" == "sg1" ]]
+}
+verify_sg1_mtu() {
+    # $1=domain. sg1: MTU front WAJIB 800, diverifikasi dari unit front
+    # (bukan sekadar catatan). Beda/tidak ada = gagal (return 1).
+    # Server lain: tidak dipaksa (1232 standar, custom dipertahankan).
+    local domain="${1:-}" mtu
+    is_sg1 "$domain" || return 0
+    mtu=$(slowdns_front_mtu)
+    if [[ "$mtu" == "800" ]]; then
+        info "MTU front SlowDNS sg1 terverifikasi 800 dari ${SLOWDNS_FRONT_UNIT} (pengecualian RTO sg1)."
+        return 0
+    fi
+    error "MTU front SlowDNS sg1 WAJIB 800, tapi di ${SLOWDNS_FRONT_UNIT} terbaca: ${mtu:-tidak ada flag -mtu}. Jangan samakan ke 1232 — perbaiki unit front dari bahan terminal ROODYZAIN, lalu tes HP."
+    return 1
+}
+install_step() {
+    # $1=label komponen wajib, sisanya perintah. Gagal dicatat ke
+    # INSTALL_FAILURES (ringkasan BELUM SELESAI + exit nonzero), tapi
+    # komponen berikutnya tetap dicoba supaya ringkasannya lengkap.
+    local label="$1"; shift
+    if "$@"; then
+        return 0
+    fi
+    error "Komponen wajib GAGAL: ${label}"
+    INSTALL_FAILURES+=("$label")
+    return 1
+}
+install_fail_summary() {
+    # Ringkasan akhir gagal: BELUM SELESAI (bukan "selesai"), daftar
+    # komponen wajib yang gagal, restore service yang dihentikan.
+    error "Instalasi BELUM SELESAI — jangan anggap beres. Komponen wajib yang gagal:"
+    local f
+    for f in "${INSTALL_FAILURES[@]:-}"; do
+        [[ -n "$f" ]] && error "  - ${f}"
+    done
+    if ((${#STOPPED_SERVICES[@]} > 0)); then
+        warn "Menyalakan lagi service yang dihentikan selama instalasi: ${STOPPED_SERVICES[*]}"
+        restore_stopped_services
+    fi
+    return 1
+}
 slowdns_front_pair_domain() {
     # $1=port forward (5353=DNSTT, 5302=Surya) — domain pasangan
     # -dnstt-domain yang -dnstt-forward-nya berakhir :<port> (dipilih
@@ -896,7 +1257,7 @@ show_xray_failure() {
 # sehingga Xray gagal start dengan exit code 23 — padahal `xray -test`
 # (dijalankan sebagai root) lolos. Itu penyebab pasti kegagalan di VPS user
 # (status=23, "open /var/log/xray/access.log: permission denied").
-# Direproduksi & diverifikasi dengan Xray 26.11.9 asli: sebagai nobody +
+# Direproduksi & diverifikasi dengan core sendiri 26.12.22: nobody +
 # /var/log/xray milik root -> exit 23; setelah chown ke nobody -> jalan.
 xray_service_user() {
     local u="${VPS_MANAGER_XRAY_USER:-}"
@@ -989,7 +1350,7 @@ setup_ufw() {
 }
 
 # -----------------------------------------------------------------------------
-# Install Xray-core resmi
+# Install core Xray SENDIRI ROODYZAIN 26.12.22 (pin SHA d88491a1)
 # -----------------------------------------------------------------------------
 install_xray() {
     # Core PIN d88491a1 dari bahan noobzvpns (sama panel/terminal).
@@ -1000,9 +1361,9 @@ install_xray() {
     local have=""
     [[ -x "$XRAY_BIN" ]] && have=$(sha256sum "$XRAY_BIN" 2>/dev/null | awk '{print $1}')
     if [[ "$have" == "$XRAY_CORE_PIN_SHA" ]]; then
-        info "Core Xray pin sudah terpasang: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+        info "Core Xray pin sudah terpasang: $(core_label)"
     else
-        info "Menginstall core Xray pin 26.11.9 (SHA d88491a1) dari bahan noobzvpns..."
+        info "Menginstall ${XRAY_CORE_LABEL} dari bahan noobzvpns..."
         local tmpdir p ok=1
         tmpdir=$(mktemp -d /tmp/rz-xray-core-XXXXXX) || { error "Gagal buat folder unduh core."; return 1; }
         : > "$tmpdir/xray.gz.b64"
@@ -1040,7 +1401,7 @@ install_xray() {
         rm -rf "$tmpdir"
         [[ "$(sha256sum "$XRAY_BIN" | awk '{print $1}')" == "$XRAY_CORE_PIN_SHA" ]] \
             || { error "SHA core sesudah pasang tidak cocok pin."; return 1; }
-        info "Core Xray pin terpasang: $("$XRAY_BIN" version 2>/dev/null | head -n 1)"
+        info "Core Xray pin terpasang: $(core_label)"
     fi
     # Unit xray bila belum ada (fresh tanpa installer resmi):
     # User=nobody + CAP_NET_BIND_SERVICE (REALITY 443), config
@@ -1133,12 +1494,15 @@ issue_cert_acme() {
     "${acme_home}/acme.sh" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
     # Port 80 harus bebas untuk validasi standalone.
     # (Dulu cukup stop Nginx; kini HAProxy yang memegang 80/443.)
-    if systemctl is-active --quiet nginx; then
-        systemctl stop nginx
-    fi
-    if systemctl is-active --quiet haproxy; then
-        systemctl stop haproxy
-    fi
+    # Yang dihentikan DICATAT: issue_cert menyalakan lagi bila gagal,
+    # trap EXIT menyalakan lagi bila proses mati di tengah. Bila sukses,
+    # pemanggil (write_nginx_conf/setup_haproxy/Fixx Domain) yang restart.
+    local svc
+    for svc in nginx haproxy; do
+        if systemctl is-active --quiet "$svc"; then
+            systemctl stop "$svc" && register_stopped_service "$svc"
+        fi
+    done
     if ! "${acme_home}/acme.sh" --issue -d "$domain" --standalone --keylength ec-256 >/tmp/acme-issue.log 2>&1; then
         # acme.sh mengembalikan non-zero saat "Domains not changed. Skipping"
         # (sertifikat sudah ada & belum waktunya renew) — itu BUKAN kegagalan.
@@ -1173,7 +1537,7 @@ issue_cert() {
         warn "certbot tidak terinstall — fallback dilewati (install: apt-get install -y certbot python3-certbot-nginx)."
     fi
     if command -v certbot >/dev/null 2>&1; then
-        systemctl start nginx 2>/dev/null || true
+        systemctl start nginx 2>/dev/null && unregister_stopped_service nginx || true
         local certbot_email_args=(--email "$email")
         [[ -z "$email" ]] && certbot_email_args=(--register-unsafely-without-email)
         if certbot --nginx -d "$domain" "${certbot_email_args[@]}" --agree-tos --non-interactive --redirect; then
@@ -1187,6 +1551,12 @@ issue_cert() {
         fi
     fi
     error "Semua cara penerbitan sertifikat gagal. Perbaiki DNS/port 80 lalu ulangi menu 1."
+    # GAGAL = nyalakan lagi nginx/HAProxy yang tadi dihentikan untuk
+    # validasi standalone — jangan tinggalkan panel/akun mati.
+    if ((${#STOPPED_SERVICES[@]} > 0)); then
+        warn "Menyalakan lagi service yang dihentikan untuk validasi sertifikat: ${STOPPED_SERVICES[*]}"
+        restore_stopped_services
+    fi
     return 1
 }
 
@@ -1213,23 +1583,41 @@ write_nginx_conf() {
     vmess_path=$(state_get '.install.ws_paths.vmess')
     vless_path=$(state_get '.install.ws_paths.vless')
     trojan_path=$(state_get '.install.ws_paths.trojan')
+    # Config asing/panel: preflight + ekstrak SEBELUM file disentuh.
+    # Gagal ekstrak / bentrok = abort, config lama utuh.
+    foreign_config_preflight || return 1
+    local preserved_file backup_file="" tmp_conf had_panel=0
+    preserved_file=$(mktemp /tmp/vm-nginx-foreign-XXXXXX) || return 1
+    local known_paths=()
+    [[ -n "$vmess_path" ]] && known_paths+=("$vmess_path")
+    [[ -n "$vless_path" ]] && known_paths+=("$vless_path")
+    [[ -n "$trojan_path" ]] && known_paths+=("$trojan_path")
+    if ! nginx_foreign_blocks "$NGINX_CONF" "${known_paths[@]:-}" > "$preserved_file"; then
+        error "Gagal mempertahankan config asing di ${NGINX_CONF} — berhenti, config lama utuh."
+        rm -f "$preserved_file"; return 1
+    fi
+    if [[ -f "$NGINX_CONF" ]] && grep -qE 'location[[:space:]]+[^ {]*/panel' "$NGINX_CONF" 2>/dev/null; then
+        had_panel=1
+    fi
+    mkdir -p "$BACKUP_DIR" "$(dirname "$NGINX_CONF")"
+    if [[ -f "$NGINX_CONF" ]]; then
+        backup_file="${BACKUP_DIR}/vps-manager.conf.$(date '+%Y%m%d-%H%M%S')"
+        cp -a "$NGINX_CONF" "$backup_file" || { rm -f "$preserved_file"; return 1; }
+        info "Backup config Nginx lama: ${backup_file}"
+    fi
+    tmp_conf="${NGINX_CONF}.tmp.$$"
 
     # Nginx TIDAK boleh lagi listen 80/443 (milik HAProxy). Tapi paket Nginx
     # Ubuntu membawa site default (/etc/nginx/sites-enabled/default, listen
     # 80) dan install lama bisa meninggalkan file lain yang listen 80/443.
-    # Bila ada yang tersisa, Nginx gagal start: "bind() to 0.0.0.0:80
-    # failed" (persis 27 Nov 2026) — padahal nginx -t lolos. Bersihkan:
-    # hapus site default, dan pindahkan file lain yang listen 80/443 ke
-    # backup (bukan dihapus) supaya tidak bentrok dengan HAProxy.
-    rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-    local other f
-    other=$(grep -rlE 'listen[[:space:]]+(\[::\]:)?(80|443)([[:space:]]|;)' /etc/nginx/conf.d /etc/nginx/sites-enabled 2>/dev/null | grep -v "^${NGINX_CONF}$" || true)
-    for f in $other; do
-        warn "Config Nginx lain masih listen 80/443: ${f} — dipindah ke backup supaya HAProxy bisa pegang 80/443."
-        mv "$f" "${f}.vps-manager-bak-$(date '+%Y%m%d-%H%M')" 2>/dev/null || true
-    done
+    # Bila site default tersisa, Nginx gagal start: "bind() to
+    # 0.0.0.0:80 failed" (persis 27 Nov 2026) — padahal nginx -t lolos.
+    # HANYA site default distro (tanpa /panel/, sudah dicek preflight)
+    # yang dihapus. Config asing lain listen 80/443 = preflight abort,
+    # tidak pernah dipindah/dihapus diam-diam.
+    rm -f "${NGINX_SITES_ENABLED_DIR}/default" 2>/dev/null || true
 
-    cat > "$NGINX_CONF" <<EOF
+    cat > "$tmp_conf" <<EOF
 # vps-manager — Nginx internal (dibuat otomatis, jangan edit manual).
 # Domain: ${domain}
 # Hanya listen di localhost:${NGINX_INTERNAL_PORT}; port 80/443 dipegang HAProxy.
@@ -1330,16 +1718,47 @@ server {
     }
 }
 EOF
+    # Sisipkan blok asing: location/directive di dalam server, upstream/
+    # server tambahan di luar server. Verbatim dari config sebelumnya.
+    if ! python3 - "$tmp_conf" "$preserved_file" <<'PYEOF'
+import sys
+conf, pres = sys.argv[1], open(sys.argv[2]).read()
+inside, _, outside = pres.partition("#__VM_FOREIGN_OUTSIDE__")
+inside = inside.replace("#__VM_FOREIGN_INSIDE__", "").strip("\n")
+outside = outside.strip("\n")
+text = open(conf).read()
+if inside:
+    idx = text.rstrip().rfind("}")
+    text = text[:idx] + "    # --- dipertahankan dari config sebelumnya (asing/panel) ---\n" \
+        + inside + "\n" + text[idx:]
+if outside:
+    text = text.rstrip("\n") + "\n\n# --- dipertahankan dari config sebelumnya (asing/panel) ---\n" + outside + "\n"
+open(conf, "w").write(text)
+PYEOF
+    then
+        error "Gagal menyisipkan config asing yang dipertahankan — config lama utuh."
+        rm -f "$tmp_conf" "$preserved_file"; return 1
+    fi
+    rm -f "$preserved_file"
+    if (( had_panel == 1 )) && ! grep -qE 'location[[:space:]]+[^ {]*/panel' "$tmp_conf"; then
+        error "Location /panel/ HILANG dari config baru — dibatalkan, config lama utuh."
+        rm -f "$tmp_conf"; return 1
+    fi
+    mv "$tmp_conf" "$NGINX_CONF" || return 1
     if ! nginx -t >/tmp/nginx-test.log 2>&1; then
-        error "Validasi Nginx GAGAL — rollback ke config sebelumnya:"
+        error "Validasi Nginx GAGAL — rollback ke config sebelumnya (${backup_file:-tidak ada}):"
         cat /tmp/nginx-test.log >&2 || true
-        local last
-        last=$(ls -t "${BACKUP_DIR}"/vps-manager.conf.* 2>/dev/null | head -n 1 || true)
-        if [[ -n "$last" ]]; then cp -a "$last" "$NGINX_CONF"; fi
+        if [[ -n "$backup_file" && -f "$backup_file" ]]; then
+            cp -a "$backup_file" "$NGINX_CONF"
+            systemctl reload-or-restart nginx 2>/dev/null || true
+        else
+            rm -f "$NGINX_CONF"
+        fi
         return 1
     fi
-    info "Config Nginx valid (nginx -t OK)."
-    systemctl reload-or-restart nginx
+    info "Config Nginx valid (nginx -t OK)${backup_file:+, backup lama di ${backup_file}}."
+    (( had_panel == 1 )) && info "Location /panel/ dipertahankan dari config sebelumnya."
+    systemctl reload-or-restart nginx || { error "Nginx gagal reload/restart sesudah config baru."; return 1; }
 }
 
 # -----------------------------------------------------------------------------
@@ -1390,42 +1809,91 @@ detect_public_ip() {
 
 # Setup mode REALITY (dipakai menu 1 pilihan 2, dan sebagai fallback bila
 # sertifikat domain gagal — user tetap bisa memakai VLESS tanpa domain).
+reality_pub_from_priv() {
+    # $1=private key base64url — turunkan public key X25519 via openssl
+    # (PKCS8 DER: prefix tetap + 32 byte raw). Kosong bila gagal.
+    local priv="$1" raw der pub
+    raw=$(mktemp); der=$(mktemp)
+    printf '%s' "$priv" | tr '_-' '/+' | awk '{print $0 substr("===", 1, (4 - length($0) % 4) % 4)}' \
+        | base64 -d > "$raw" 2>/dev/null || { rm -f "$raw" "$der"; return 1; }
+    [[ $(stat -c%s "$raw" 2>/dev/null || echo 0) -eq 32 ]] || { rm -f "$raw" "$der"; return 1; }
+    printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20' > "$der"
+    cat "$raw" >> "$der"
+    pub=$(openssl pkey -inform DER -in "$der" -pubout -outform DER 2>/dev/null \
+        | tail -c 32 | base64 -w0 | tr '+/' '-_' | tr -d '=')
+    rm -f "$raw" "$der"
+    [[ "$pub" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+    printf '%s' "$pub"
+}
 install_reality() {
     free_port_or_ask 443 "VLESS REALITY" || return 1
-    local priv pub sid
-    local key_out
-    key_out=$("$XRAY_BIN" x25519 2>/tmp/x25519.err)
-    priv=$(printf '%s' "$key_out" | awk -F': ' '/Private key/{print $2}')
-    pub=$(printf '%s' "$key_out" | awk -F': ' '/Public key/{print $2}')
-    if [[ -z "$priv" || -z "$pub" ]]; then
-        warn "xray x25519 gagal — coba generate keypair dengan openssl sebagai gantinya."
-        warn "Error xray x25519: $(cat /tmp/x25519.err 2>/dev/null | head -n 3 | tr '\n' ' ')"
-        # Fallback openssl: private key = 32 byte terakhir DER PKCS8,
-        # public key = 32 byte terakhir DER SPKI; keduanya base64url tanpa padding
-        # (format yang sama dengan yang dihasilkan `xray x25519`).
-        local k_priv k_pub
-        k_priv=$(mktemp); k_pub=$(mktemp)
-        if openssl genpkey -algorithm X25519 -out "$k_priv" 2>/dev/null \
-            && openssl pkey -in "$k_priv" -pubout -outform DER -out "$k_pub" 2>/dev/null; then
-            priv=$(tail -c 32 "$k_priv" | base64 -w0 | tr '+/' '-_' | tr -d '=')
-            pub=$(tail -c 32 "$k_pub" | base64 -w0 | tr '+/' '-_' | tr -d '=')
+    local priv pub sid dest sni
+    # REUSE keypair lama (state, fallback config Xray aktif): reinstall
+    # TIDAK boleh mengganti private/public/shortId — link klien lama
+    # langsung mati bila diganti. Generate hanya bila belum ada/rusak.
+    priv=$(state_get '.install.reality.private_key // ""' 2>/dev/null)
+    pub=$(state_get '.install.reality.public_key // ""' 2>/dev/null)
+    sid=$(state_get '.install.reality.short_id // ""' 2>/dev/null)
+    dest=$(state_get '.install.reality.dest // ""' 2>/dev/null)
+    sni=$(state_get '.install.reality.sni // ""' 2>/dev/null)
+    if [[ ! "$priv" =~ ^[A-Za-z0-9_-]{43}$ && -f "$XRAY_CONFIG" ]]; then
+        priv=$(jq -r '[.inbounds[]? | .streamSettings.realitySettings.privateKey // empty] | first // ""' "$XRAY_CONFIG" 2>/dev/null)
+        [[ -z "$sid" ]] && sid=$(jq -r '[.inbounds[]? | .streamSettings.realitySettings.shortIds[]? // empty] | first // ""' "$XRAY_CONFIG" 2>/dev/null)
+        [[ -z "$dest" ]] && dest=$(jq -r '[.inbounds[]? | .streamSettings.realitySettings.dest // empty] | first // ""' "$XRAY_CONFIG" 2>/dev/null)
+        [[ -z "$sni" ]] && sni=$(jq -r '[.inbounds[]? | .streamSettings.realitySettings.serverNames[]? // empty] | first // ""' "$XRAY_CONFIG" 2>/dev/null)
+    fi
+    if [[ "$priv" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+        local derived=""
+        derived=$(reality_pub_from_priv "$priv" || true)
+        if [[ -n "$derived" ]]; then
+            if [[ -n "$pub" && "$pub" != "$derived" ]]; then
+                warn "Public key REALITY di state tidak cocok private key-nya — diperbaiki dari private key lama (keypair TIDAK diganti)."
+            fi
+            pub="$derived"
         fi
-        rm -f "$k_priv" "$k_pub"
+        [[ "$sid" =~ ^[0-9a-fA-F]{2,16}$ ]] || sid=$(openssl rand -hex 8)
+        [[ -n "$dest" ]] || dest="www.microsoft.com"
+        [[ -n "$sni" ]] || sni="$dest"
+        info "Keypair REALITY lama dipakai ulang (reinstall tidak mengganti keypair/shortId — link klien tetap jalan)."
+    else
+        local key_out
+        key_out=$("$XRAY_BIN" x25519 2>/tmp/x25519.err)
+        priv=$(printf '%s' "$key_out" | awk -F': ' '/Private key/{print $2}')
+        pub=$(printf '%s' "$key_out" | awk -F': ' '/Public key/{print $2}')
+        if [[ -z "$priv" || -z "$pub" ]]; then
+            warn "xray x25519 gagal — coba generate keypair dengan openssl sebagai gantinya."
+            warn "Error xray x25519: $(cat /tmp/x25519.err 2>/dev/null | head -n 3 | tr '\n' ' ')"
+            local k_priv k_pub
+            k_priv=$(mktemp); k_pub=$(mktemp)
+            if openssl genpkey -algorithm X25519 -out "$k_priv" 2>/dev/null \
+                && openssl pkey -in "$k_priv" -pubout -outform DER -out "$k_pub" 2>/dev/null; then
+                priv=$(tail -c 32 "$k_priv" | base64 -w0 | tr '+/' '-_' | tr -d '=')
+                pub=$(tail -c 32 "$k_pub" | base64 -w0 | tr '+/' '-_' | tr -d '=')
+            fi
+            rm -f "$k_priv" "$k_pub"
+        fi
+        if [[ -z "$priv" || -z "$pub" ]]; then
+            error "Gagal generate keypair REALITY (xray x25519 dan openssl sama-sama gagal)."
+            error "Coba manual di VPS: $XRAY_BIN x25519  — lalu kirim outputnya."
+            return 1
+        fi
+        sid=$(openssl rand -hex 8)
+        dest="www.microsoft.com"; sni="www.microsoft.com"
+        info "Keypair REALITY baru dibuat (belum ada keypair lama yang valid)."
     fi
-    if [[ -z "$priv" || -z "$pub" ]]; then
-        error "Gagal generate keypair REALITY (xray x25519 dan openssl sama-sama gagal)."
-        error "Coba manual di VPS: $XRAY_BIN x25519  — lalu kirim outputnya."
-        return 1
-    fi
-    sid=$(openssl rand -hex 8)
     jq_state --arg priv "$priv" --arg pub "$pub" --arg sid "$sid" \
+        --arg dest "$dest" --arg sni "$sni" \
         '.install.mode="reality"
          | .install.reality.private_key=$priv | .install.reality.public_key=$pub
          | .install.reality.short_id=$sid
+         | .install.reality.dest=$dest | .install.reality.sni=$sni
          | .install.installed_at=(now | strftime("%Y-%m-%dT%H:%M:%S%z"))'
-    jq_state '.install.ws_paths.vmess="/vmess" | .install.ws_paths.vless="/vless" | .install.ws_paths.trojan="/trojan"'
-    info "Keypair REALITY dibuat. Public key (untuk link klien): ${pub}"
-    info "ShortId: ${sid} | SNI tujuan: www.microsoft.com"
+    # Path WS lama dipertahankan; hanya isi default bila kosong.
+    jq_state '.install.ws_paths.vmess=(if (.install.ws_paths.vmess // "") == "" then "/vmess" else .install.ws_paths.vmess end)
+            | .install.ws_paths.vless=(if (.install.ws_paths.vless // "") == "" then "/vless" else .install.ws_paths.vless end)
+            | .install.ws_paths.trojan=(if (.install.ws_paths.trojan // "") == "" then "/trojan" else .install.ws_paths.trojan end)'
+    info "REALITY public key (untuk link klien): ${pub}"
+    info "ShortId: ${sid} | SNI tujuan: ${sni}"
 }
 
 # SlowDNS (DNS Tunnel) — server standalone baru (khusus HTTP Custom).
@@ -2589,12 +3057,12 @@ EOF
     systemctl enable ws-epro >/dev/null 2>&1 || true
     systemctl restart ws-epro 2>/dev/null || systemctl start ws-epro 2>/dev/null || true
     sleep 1
-    if systemctl is-active --quiet ws-epro 2>/dev/null; then
+    if systemctl is-active --quiet ws-epro 2>/dev/null && port_tcp 10090; then
         info "ws-epro berjalan (127.0.0.1:10090 -> SSH 22)."
-    else
-        warn "ws-epro gagal start — SSH WS (/ssh-ws) tidak jalan; VMess/VLESS/Trojan tetap jalan."
+        return 0
     fi
-    return 0
+    error "ws-epro gagal start / port 10090 tidak LISTEN — SSH WS (/ssh-ws) tidak jalan."
+    return 1
 }
 
 ws_stunnel_setup() {
@@ -2845,7 +3313,7 @@ if __name__ == '__main__':
     main()
 WSEOF
     chmod +x /usr/bin/ws-stunnel
-    python3 -m py_compile /usr/bin/ws-stunnel 2>/dev/null || warn "ws-stunnel gagal py_compile."
+    python3 -m py_compile /usr/bin/ws-stunnel 2>/dev/null || { error "ws-stunnel gagal py_compile."; return 1; }
     cat > /etc/systemd/system/ws-stunnel.service <<'EOF'
 [Unit]
 Description=SSH WebSocket tunnel (ws-stunnel)
@@ -2863,12 +3331,12 @@ EOF
     systemctl enable ws-stunnel >/dev/null 2>&1 || true
     systemctl restart ws-stunnel 2>/dev/null || systemctl start ws-stunnel 2>/dev/null || true
     sleep 1
-    if systemctl is-active --quiet ws-stunnel 2>/dev/null; then
+    if systemctl is-active --quiet ws-stunnel 2>/dev/null && port_tcp 10015; then
         info "ws-stunnel berjalan (127.0.0.1:10015 -> Dropbear 109)."
-    else
-        warn "ws-stunnel gagal start — SSH WS via ws-stunnel tidak jalan; ws-epro tetap jadi cadangan."
+        return 0
     fi
-    return 0
+    error "ws-stunnel gagal start / port 10015 tidak LISTEN — SSH WS via ws-stunnel tidak jalan."
+    return 1
 }
 
 setup_udpgw() {
@@ -3220,16 +3688,21 @@ UDPEOF
         info "Binary badvpn-udpgw sudah ada — build dilewati."
     fi
     # Unit systemd template (ditulis ulang oleh udpgw install bila perlu).
-    /usr/bin/udpgw install >/dev/null 2>&1 || warn "udpgw install gagal — cek /var/log/vps-udpgw-install.log"
+    if ! /usr/bin/udpgw install >/dev/null 2>&1; then
+        error "udpgw install gagal — cek /var/log/vps-udpgw-install.log"
+        return 1
+    fi
     # Matikan forwarder Python lama supaya tidak berebut port 7100-7300.
     systemctl stop vps-udp.service 2>/dev/null || true
     systemctl disable vps-udp.service 2>/dev/null || true
-    if systemctl is-active --quiet badvpn-udpgw@7100 2>/dev/null; then
+    local udp_ok=0 udp_p
+    for udp_p in $ports; do port_udp "$udp_p" && udp_ok=$((udp_ok+1)); done
+    if (( udp_ok == 6 )); then
         info "UDPGW (badvpn) berjalan di port 7100-7600."
-    else
-        warn "UDPGW (badvpn) belum aktif — cek: udpgw status"
+        return 0
     fi
-    return 0
+    error "UDPGW (badvpn) hanya ${udp_ok}/6 port UDP LISTEN — cek: udpgw status"
+    return 1
 }
 
 # -----------------------------------------------------------------------------
@@ -3711,9 +4184,15 @@ do_install() {
     local mode="${1:-}" domain="${2:-}" email="${3:-}"
     local cur_mode
     cur_mode=$(state_get '.install.mode // ""')
-
-    check_deps
-    install_xray || return 1
+    INSTALL_FAILURES=()
+    INSTALL_SUCCEEDED=0
+    # Gate OS keras + config asing SEBELUM menyentuh apa pun.
+    check_os_install || return 1
+    if [[ "$mode" == "domain" ]]; then
+        foreign_config_preflight || return 1
+    fi
+    check_deps || { INSTALL_FAILURES+=("dependensi (apt)"); install_fail_summary; return 1; }
+    install_xray || { INSTALL_FAILURES+=("core Xray pin (${XRAY_CORE_LABEL})"); install_fail_summary; return 1; }
     ensure_xray_logdir
 
     # Pilih mode bila belum diberikan.
@@ -3768,8 +4247,9 @@ do_install() {
         elif [[ -z "$vps_ip" ]]; then
             warn "IP publik VPS tidak terdeteksi — tidak bisa memastikan domain sudah benar. Lanjut, tapi bila sertifikat gagal, cek A record manual."
         fi
-        free_port_or_ask 80 "HTTP (validasi ACME)" || return 1
-        free_port_or_ask 443 "HTTPS" || return 1
+        foreign_config_preflight || return 1
+        free_port_or_ask 80 "HTTP (validasi ACME)" || { install_fail_summary; return 1; }
+        free_port_or_ask 443 "HTTPS" || { install_fail_summary; return 1; }
         # Path WS TETAP (permintaan user): /vmess, /vless, /trojan.
         # Dulu acak (/vmess-xxxx) supaya tidak mudah ditebak; user minta yang
         # sederhana saja, dan install ulang akan menyeragamkan path lama ke ini.
@@ -3787,44 +4267,44 @@ do_install() {
             read -r -p "Lanjut install dengan mode REALITY saja (VLESS TCP 443, tanpa domain/sertifikat — bisa langsung dipakai)? [y/N]: " ans
             if [[ "${ans:-}" =~ ^[Yy]$ ]]; then
                 mode="reality"
-                install_reality || return 1
+                install_reality || { INSTALL_FAILURES+=("REALITY (fallback sertifikat gagal)"); install_fail_summary; return 1; }
             else
+                INSTALL_FAILURES+=("sertifikat domain")
+                install_fail_summary
                 return 1
             fi
         fi
         if [[ "$mode" == "domain" ]]; then
             backup_config
-            write_nginx_conf "$domain" || return 1
-            systemctl enable nginx >/dev/null 2>&1 || true
-            systemctl start nginx 2>/dev/null || systemctl reload nginx
-            # Jembatan SSH WS (wajib supaya /ssh-ws di port 80 & 443 benar-benar jalan).
-            setup_ws_epro || true
-            # ws-stunnel (ala ROODYZAIN): jembatan SSH-WS utama — HAProxy
-            # meneruskan /ssh-ws dan path "/" + Upgrade ke sini.
-            ws_stunnel_setup || true
-            # UDPGW badvpn (ala ROODYZAIN): gateway UDP 7100-7600 -> SSH.
-            setup_udpgw || true
-            # HAProxy ambil alih 80/443 (SSH mentah + WS sama-sama jalan).
-            # Harus sesudah Nginx pindah ke port internal (write_nginx_conf di
-            # atas) supaya 80/443 sudah bebas saat HAProxy bind.
-            setup_haproxy || warn "HAProxy gagal dipasang — 80/443 belum pindah (coba menu 12 -> 10 Fixx Haproxy)."
-            if ((${#STOPPED_SERVICES[@]} > 0)); then
-                warn "Layanan lama berikut TETAP berhenti (portnya kini dipakai Nginx baru): ${STOPPED_SERVICES[*]}."
-                warn "Itu sengaja — instalasi VPN lama tidak dihapus, hanya dimatikan supaya tidak bentrok."
+            # Nginx wajib: gagal tulis/validasi = berhenti + ringkasan
+            # BELUM SELESAI (config lama sudah di-rollback write_nginx_conf).
+            if ! install_step "Nginx (config internal, /panel/ + config asing dipertahankan)" write_nginx_conf "$domain"; then
+                install_fail_summary; return 1
             fi
+            systemctl enable nginx >/dev/null 2>&1 || true
+            install_step "Nginx aktif" systemctl start nginx || true
+            # Komponen wajib (HAProxy, Nginx, SSH UDP-HC, WS ePRO):
+            # gagal satu = catat, lanjut coba sisanya, akhir BELUM
+            # SELESAI + exit nonzero. Tidak ada lagi "|| true" diam-diam.
+            install_step "WS ePRO (SSH WebSocket 10090)" setup_ws_epro || true
+            install_step "ws-stunnel (SSH-WS utama 10015)" ws_stunnel_setup || true
+            install_step "UDPGW badvpn (UDP 7100-7600)" setup_udpgw || true
+            # HAProxy ambil alih 80/443 (SSH mentah + WS sama-sama jalan).
+            install_step "HAProxy (80/443, config asing dipertahankan)" setup_haproxy || true
         fi
     else
-        install_reality || return 1
+        install_reality || { INSTALL_FAILURES+=("REALITY"); install_fail_summary; return 1; }
     fi
 
-    setup_ufw "$mode"
-    setup_cron_expired
-    install_self
-    # SSH UDP-HC (BadVPN 7100/7200/7300) + OHP (SSH 8181, Dropbear 8282) —
-    # wajib supaya akun jalan di HTTP Custom; non-blocking bila gagal.
-    setup_udp_forward || true
-    setup_ohp || true
-    apply_xray || return 1
+    install_step "UFW" setup_ufw "$mode" || true
+    install_step "cron expired/trial" setup_cron_expired || true
+    install_step "install_self (/usr/local/bin/vps-manager)" install_self || true
+    # SSH UDP-HC (7100/7200/7300) + OHP (8181/8282): wajib akun HC.
+    install_step "SSH UDP-HC (UDP 7100/7200/7300)" setup_udp_forward || true
+    install_step "OHP (SSH 8181 + Dropbear 8282)" setup_ohp || true
+    if ! install_step "Xray aktif (${XRAY_CORE_LABEL})" apply_xray; then
+        install_fail_summary; return 1
+    fi
     echo
     # Fresh vps-manager saja TIDAK memasang front gabungan/
     # DNSTT/MaxDNS: jangan klaim lengkap. Bahan front dari
@@ -3832,22 +4312,36 @@ do_install() {
     # ini); MTU 800 pengecualian tertulis khusus sg1.
     if [[ ! -f "$SLOWDNS_FRONT_UNIT" ]]; then
         warn "BELUM LENGKAP: front SlowDNS gabungan + DNSTT/alias + MaxDNS belum terpasang dari vps-manager saja. Pasang dari bahan terminal ROODYZAIN (install-slowdns-1ftunnel), buat record NS nameserver-nya, lalu tes HP. Khusus sg1: MTU front wajib 800 (pengecualian RTO sg1, server lain 1232)."
+        INSTALL_FAILURES+=("front SlowDNS gabungan + DNSTT/alias + MaxDNS belum terpasang")
     elif [[ -z "$(dnstt_domain)" || -z "$(dnstt_alias_domain)" ]] || ! maxdns_chain >/dev/null; then
         warn "BELUM LENGKAP: front ada tapi rantai DNSTT/alias/MaxDNS belum lengkap (cek pasangan -dnstt-domain :5353/:5354 + flag -max-* di $SLOWDNS_FRONT_UNIT). Perbaiki dari bahan terminal ROODYZAIN, lalu tes HP. Khusus sg1: MTU front wajib 800."
+        INSTALL_FAILURES+=("rantai DNSTT/alias/MaxDNS front belum lengkap")
     fi
-    info "Instalasi selesai — mode: ${mode}"
+    # MTU sg1 diverifikasi dari unit front, bukan sekadar catatan.
+    verify_sg1_mtu "$domain" || INSTALL_FAILURES+=("MTU front sg1 bukan 800 (cek -mtu di ${SLOWDNS_FRONT_UNIT})")
+    echo
+    do_check || INSTALL_FAILURES+=("cek rantai koneksi (--check) gagal")
+    if ((${#INSTALL_FAILURES[@]} > 0)); then
+        install_fail_summary
+        return 1
+    fi
+    INSTALL_SUCCEEDED=1
+    if ((${#STOPPED_SERVICES[@]} > 0)); then
+        warn "Layanan asing lama berikut TETAP berhenti (portnya kini dipakai HAProxy/Nginx sendiri): ${STOPPED_SERVICES[*]}."
+        warn "Itu sengaja — tidak dihapus dan tidak di-disable; nyalakan manual bila masih perlu (portnya harus bebas dulu)."
+        STOPPED_SERVICES=()
+    fi
+    info "Instalasi selesai — mode: ${mode} | core: $(core_label)"
     if [[ "$mode" == "domain" ]]; then
         info "Domain: ${domain} | WS: VMess $(state_get '.install.ws_paths.vmess'), VLESS $(state_get '.install.ws_paths.vless'), Trojan $(state_get '.install.ws_paths.trojan')"
     else
-        info "REALITY: VLESS TCP 443 (SNI www.microsoft.com), VMess WS port 10001"
+        info "REALITY: VLESS TCP 443 (SNI $(state_get '.install.reality.sni // "www.microsoft.com"')), VMess WS port 10001"
     fi
     info "Perintah: menu  (buka menu ini lagi kapan saja)  |  vps-manager --help  (non-interaktif)"
     if [[ "$mode" == "domain" ]]; then
         info "Link permanen script (tidak expired): https://${domain}/vps-manager.sh"
         info "Install di VPS lain: curl -fsSL https://${domain}/vps-manager.sh -o /tmp/vps-manager.sh && bash -n /tmp/vps-manager.sh && cp /tmp/vps-manager.sh /usr/local/bin/vps-manager && chmod +x /usr/local/bin/vps-manager && vps-manager"
     fi
-    echo
-    do_check
 }
 
 # -----------------------------------------------------------------------------
@@ -5953,16 +6447,11 @@ feat_change_domain() {
         return 1
     fi
     backup_config
-    write_nginx_conf "$new_domain"
-    if nginx -t 2>/dev/null; then
-        systemctl reload nginx 2>/dev/null || systemctl restart nginx
-    else
-        error "nginx -t gagal — cek /etc/nginx/conf.d/vps-manager.conf"
-        return 1
-    fi
+    write_nginx_conf "$new_domain" || { error "Tulis ulang Nginx gagal (config lama di-rollback)."; return 1; }
     apply_xray || { error "Xray gagal start dengan domain baru."; show_xray_failure; return 1; }
     haproxy_sync_cert 2>/dev/null || true
-    systemctl restart haproxy 2>/dev/null || true
+    write_haproxy_conf || { error "Tulis ulang HAProxy gagal (config lama dipertahankan)."; return 1; }
+    systemctl restart haproxy 2>/dev/null || { error "HAProxy gagal restart."; return 1; }
     systemctl restart ws-epro 2>/dev/null || true
     info "Domain diganti ke $new_domain."
 }
@@ -6022,11 +6511,25 @@ write_haproxy_conf() {
     # TIDAK pakai PROXY protocol (send-proxy-v2): Xray vps-manager tidak
     # mengaktifkan acceptProxyProtocol dan Nginx tidak mengirimnya — kalau
     # diaktifkan, rantai Nginx/Xray rusak. Xray melihat IP HAProxy (127.0.0.1).
-    mkdir -p /etc/haproxy
-    [[ -f /etc/haproxy/haproxy.cfg ]] && cp /etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg.bak.$(date '+%Y%m%d-%H%M') 2>/dev/null || true
+    foreign_config_preflight || return 1
+    mkdir -p "$(dirname "$HAPROXY_CONF")"
+    local backup_file="" tmp_conf foreign_file panel_file
+    foreign_file=$(mktemp /tmp/vm-haproxy-foreign-XXXXXX) || return 1
+    panel_file=$(mktemp /tmp/vm-haproxy-panel-XXXXXX) || { rm -f "$foreign_file"; return 1; }
+    if ! haproxy_foreign_sections "$HAPROXY_CONF" > "$foreign_file" \
+        || ! haproxy_panel_lines "$HAPROXY_CONF" > "$panel_file"; then
+        error "Gagal mempertahankan config asing HAProxy — berhenti, config lama utuh."
+        rm -f "$foreign_file" "$panel_file"; return 1
+    fi
+    if [[ -f "$HAPROXY_CONF" ]]; then
+        backup_file="${HAPROXY_CONF}.bak.$(date '+%Y%m%d-%H%M%S')"
+        cp -a "$HAPROXY_CONF" "$backup_file" || { rm -f "$foreign_file" "$panel_file"; return 1; }
+        info "Backup config HAProxy lama: ${backup_file}"
+    fi
+    tmp_conf="${HAPROXY_CONF}.tmp.$$"
     local has_tls=0
     [[ -f "$HAPROXY_PEM" ]] && has_tls=1
-    cat > /etc/haproxy/haproxy.cfg <<HAPROXYEOF
+    cat > "$tmp_conf" <<HAPROXYEOF
 global
     log /dev/log local0
     tune.bufsize 65536
@@ -6071,7 +6574,7 @@ frontend port80
 
 HAPROXYEOF
     if (( has_tls )); then
-        cat >> /etc/haproxy/haproxy.cfg <<HAPROXYEOF
+        cat >> "$tmp_conf" <<HAPROXYEOF
 frontend port443
     bind *:443 ssl crt ${HAPROXY_PEM} alpn h2,http/1.1
     bind *:9444 ssl crt ${HAPROXY_PEM} alpn h2,http/1.1
@@ -6098,7 +6601,7 @@ frontend port443
 
 HAPROXYEOF
     fi
-    cat >> /etc/haproxy/haproxy.cfg <<HAPROXYEOF
+    cat >> "$tmp_conf" <<HAPROXYEOF
 backend ssh_raw
     mode tcp
     timeout server 30m
@@ -6276,6 +6779,37 @@ backend ws-epro
     mode http
     server wsepro 127.0.0.1:10090 check inter 5s fall 3 rise 2
 HAPROXYEOF
+    # Baris panel lama (acl/use_backend) masuk lagi ke frontend 80/443
+    # sebelum default_backend; section asing ditempel verbatim di akhir.
+    if [[ -s "$panel_file" ]]; then
+        python3 - "$tmp_conf" "$panel_file" <<'PYEOF' || { rm -f "$tmp_conf" "$foreign_file" "$panel_file"; return 1; }
+import re, sys
+conf, panel = sys.argv[1], open(sys.argv[2]).read().strip("\n")
+lines, out, section = open(conf).read().splitlines(), [], ""
+for line in lines:
+    m = re.match(r"^(frontend|backend|listen)\b[ \t]*(\S*)", line)
+    if m:
+        section = m.group(2)
+    if section in ("port80", "port443") and line.strip() == "default_backend nginx_internal":
+        out.append("    # --- routing panel dipertahankan dari config sebelumnya ---")
+        out.extend(panel.splitlines())
+    out.append(line)
+open(conf, "w").write("\n".join(out) + "\n")
+PYEOF
+    fi
+    [[ -s "$foreign_file" ]] && cat "$foreign_file" >> "$tmp_conf"
+    rm -f "$foreign_file" "$panel_file"
+    # Validasi SEBELUM mengganti config live; gagal = config lama utuh.
+    if command -v haproxy >/dev/null 2>&1; then
+        if ! haproxy -c -f "$tmp_conf" >/tmp/haproxy-test.log 2>&1; then
+            error "Config HAProxy baru TIDAK valid — config lama dipertahankan (${backup_file:-$HAPROXY_CONF}):"
+            tail -n 10 /tmp/haproxy-test.log >&2 || true
+            rm -f "$tmp_conf"
+            return 1
+        fi
+        info "Config HAProxy valid (haproxy -c OK)${backup_file:+, backup lama di ${backup_file}}."
+    fi
+    mv "$tmp_conf" "$HAPROXY_CONF" || return 1
 }
 
 haproxy_is_up() {
@@ -6307,9 +6841,9 @@ haproxy_config_diag() {
     # ExecStart dari unit (bila unit memakai file lain, di sinilah ketahuan),
     # (c) semua listener yang benar-benar dipegang proses haproxy.
     local nbind nlisten
-    nbind=$(grep -c "^[[:space:]]*bind" /etc/haproxy/haproxy.cfg 2>/dev/null || true); nbind=${nbind:-0}
+    nbind=$(grep -c "^[[:space:]]*bind" "$HAPROXY_CONF" 2>/dev/null || true); nbind=${nbind:-0}
     nlisten=$(ss -tlnp 2>/dev/null | grep -c "haproxy" || true); nlisten=${nlisten:-0}
-    info "Config /etc/haproxy/haproxy.cfg: ${nbind} baris bind | Listener haproxy (ss): ${nlisten}"
+    info "Config ${HAPROXY_CONF}: ${nbind} baris bind | Listener haproxy (ss): ${nlisten}"
     systemctl cat haproxy 2>/dev/null | grep -E "CONFIG=|ExecStart" | head -n 4 | while IFS= read -r l; do info "Unit: ${l}"; done
     ss -tlnp 2>/dev/null | grep "haproxy" | head -n 5 | while IFS= read -r l; do info "ss: ${l}"; done
 }
@@ -6345,7 +6879,7 @@ haproxy_fix_bind() {
         # sudah diturunkan ke 1024) + naikkan LimitNOFILE service, lalu coba lagi.
         if printf '%s\n' "$jlog" | grep -qi "fd limit"; then
             warn "HAProxy gagal start karena batas file descriptor (FD limit) terlalu kecil — memperbaiki (maxconn 1024 + LimitNOFILE 65535)..."
-            write_haproxy_conf
+            write_haproxy_conf || return 1
             haproxy_apply_limits
             systemctl restart haproxy 2>/dev/null || true
             sleep 2
@@ -6443,10 +6977,11 @@ setup_haproxy() {
     if ! haproxy_sync_cert; then
         warn "Belum ada sertifikat untuk HAProxy (mode REALITY?) — frontend 443/9444 dilewati, Xray REALITY tetap memegang 443."
     fi
-    write_haproxy_conf
+    write_haproxy_conf || return 1
     haproxy_apply_limits
-    if ! haproxy -c -f /etc/haproxy/haproxy.cfg 2>&1 | tail -n 5; then
-        error "Config HAProxy TIDAK valid."
+    if ! haproxy -c -f "$HAPROXY_CONF" >/tmp/haproxy-test.log 2>&1; then
+        error "Config HAProxy TIDAK valid:"
+        tail -n 5 /tmp/haproxy-test.log >&2 || true
         return 1
     fi
     if command -v ufw >/dev/null 2>&1; then
@@ -6485,24 +7020,19 @@ feat_fix_haproxy() {
         return $?
     fi
     haproxy_sync_cert 2>/dev/null || true
-    if ! haproxy -c -f /etc/haproxy/haproxy.cfg 2>&1 | tail -n 5; then
-        warn "Config HAProxy rusak — menulis ulang dari template vps-manager..."
-        write_haproxy_conf
-        haproxy -c -f /etc/haproxy/haproxy.cfg 2>&1 | tail -n 5 || { error "Config baru tetap tidak valid."; return 1; }
-    fi
-    # Config valid tapi tanpa baris bind = service jalan tanpa mendengarkan
-    # apa-apa (persis gejala 27 Nov 2026: active, worker forked, 0 listener).
-    # Ini terjadi bila file config tertimpa/berbeda — tulis ulang dari template.
-    if [[ $(grep -c "^[[:space:]]*bind" /etc/haproxy/haproxy.cfg 2>/dev/null || true) -eq 0 ]]; then
-        warn "Config HAProxy tidak punya baris bind sama sekali — menulis ulang dari template vps-manager..."
-        write_haproxy_conf
-        haproxy -c -f /etc/haproxy/haproxy.cfg 2>&1 | tail -n 5 || { error "Config baru tetap tidak valid."; return 1; }
+    # SELALU tulis ulang dari template (config valid tapi basi = routing
+    # lama tetap jalan). write_haproxy_conf: backup timestamp, pertahankan
+    # section/panel asing, validasi haproxy -c SEBELUM mengganti live;
+    # gagal validasi = config lama utuh.
+    if ! write_haproxy_conf; then
+        error "Fixx Haproxy GAGAL menulis template baru — config lama dipertahankan."
+        return 1
     fi
     haproxy_apply_limits
-    systemctl restart haproxy
+    systemctl restart haproxy || { error "HAProxy gagal restart."; haproxy_status_diag; return 1; }
     sleep 2
     if haproxy_is_up; then
-        info "HAProxy jalan."
+        info "HAProxy jalan (template baru, tervalidasi haproxy -c)."
         echo "--- Backend (harus UP bila Xray/ws-epro/Nginx jalan) ---"
         echo "  55, 8080, 8880, 2082, 2086, 2095, 222-442 + 444-1000 -> VMess 10001 / VLESS 10002 / Trojan 10003 / SSH-WS 10090"
         echo "  9444 -> Nginx :443 (TLS)"
@@ -6516,32 +7046,28 @@ feat_fix_haproxy() {
 }
 feat_fix_nginx() {
     echo "=== Fixx Nginx ==="
-    # Bersihkan config lain yang masih listen 80/443 (site default Ubuntu
-    # dsb.) — kalau tidak, Nginx gagal start "bind() to 0.0.0.0:80 failed".
-    rm -f /etc/nginx/sites-enabled/default 2>/dev/null || true
-    local other2 f2
-    other2=$(grep -rlE 'listen[[:space:]]+(\[::\]:)?(80|443)([[:space:]]|;)' /etc/nginx/conf.d /etc/nginx/sites-enabled 2>/dev/null | grep -v "^${NGINX_CONF}$" || true)
-    for f2 in $other2; do
-        warn "Config Nginx lain masih listen 80/443: ${f2} — dipindah ke backup."
-        mv "$f2" "${f2}.vps-manager-bak-$(date '+%Y%m%d-%H%M')" 2>/dev/null || true
-    done
-    if nginx -t 2>&1; then
-        info "Config Nginx valid."
-    else
-        error "Config Nginx TIDAK valid:"
-        nginx -t 2>&1 | tail -n 10
-        local domain
-        domain=$(state_get '.install.domain // ""')
-        if [[ -n "$domain" ]]; then
-            warn "Membangun ulang config Nginx dari state..."
-            backup_config
-            write_nginx_conf "$domain"
-            nginx -t 2>&1 | tail -n 5
-        fi
+    local domain
+    domain=$(state_get '.install.domain // ""')
+    if [[ -z "$domain" ]]; then
+        error "Belum ada domain di state — Fixx Nginx butuh mode domain (menu 1 dulu)."
+        return 1
     fi
-    systemctl restart nginx
+    # SELALU tulis ulang dari template: backup timestamp, /panel/ +
+    # config asing dipertahankan, nginx -t, rollback otomatis bila gagal.
+    # Config asing listen 80/443 = abort (preflight), tidak dipindah.
+    backup_config
+    if ! write_nginx_conf "$domain"; then
+        error "Fixx Nginx GAGAL — config lama di-rollback/dipertahankan."
+        return 1
+    fi
+    systemctl restart nginx || { error "Nginx gagal restart."; return 1; }
     sleep 1
-    if systemctl is-active --quiet nginx; then info "Nginx jalan."; else error "Nginx gagal jalan — cek: journalctl -u nginx -n 30"; fi
+    if systemctl is-active --quiet nginx && port_tcp "$NGINX_INTERNAL_PORT"; then
+        info "Nginx jalan (template baru, nginx -t OK, internal ${NGINX_INTERNAL_PORT} LISTEN)."
+    else
+        error "Nginx gagal jalan / internal ${NGINX_INTERNAL_PORT} tidak LISTEN — cek: journalctl -u nginx -n 30"
+        return 1
+    fi
     ss -tlnp 2>/dev/null | grep -E ":${NGINX_INTERNAL_PORT} " || warn "Port internal Nginx ${NGINX_INTERNAL_PORT} belum LISTEN (80/443 kini dipegang HAProxy, bukan Nginx)."
     systemctl reload haproxy 2>/dev/null || true
 }
@@ -6552,9 +7078,13 @@ feat_fix_ws_epro() {
     # restart): bila handler-nya yang salah (mis. signature tidak cocok
     # dengan versi modul websockets), restart saja tidak memperbaiki
     # apa-apa — file-nya yang harus diperbarui.
-    setup_ws_epro
+    if ! setup_ws_epro; then
+        error "Fixx WS ePRO GAGAL (setup_ws_epro gagal)."
+        journalctl -u ws-epro -n 20 --no-pager 2>/dev/null || true
+        return 1
+    fi
     sleep 2
-    if systemctl is-active --quiet ws-epro; then
+    if systemctl is-active --quiet ws-epro && port_tcp 10090; then
         info "ws-epro jalan."
     else
         error "ws-epro gagal jalan — log 20 baris terakhir:"
@@ -6591,40 +7121,33 @@ feat_fix_domain() {
         return 1
     fi
     backup_config
-    write_nginx_conf "$domain"
-    if nginx -t 2>/dev/null; then
-        systemctl reload nginx 2>/dev/null || systemctl restart nginx
-    else
-        error "nginx -t gagal."
-        return 1
-    fi
+    write_nginx_conf "$domain" || { error "Tulis ulang Nginx gagal (config lama di-rollback)."; return 1; }
+    # Template HAProxy ikut ditulis ulang + divalidasi (cert baru).
+    haproxy_sync_cert 2>/dev/null || true
+    write_haproxy_conf || { error "Tulis ulang HAProxy gagal (config lama dipertahankan)."; return 1; }
     apply_xray || { error "Xray gagal start."; show_xray_failure; return 1; }
     sleep 2
-    systemctl restart ws-epro 2>/dev/null || true
-    systemctl restart nginx 2>/dev/null || true
-    haproxy_sync_cert 2>/dev/null || true
-    systemctl restart haproxy 2>/dev/null || true
+    systemctl restart ws-epro 2>/dev/null || { error "ws-epro gagal restart."; return 1; }
+    systemctl restart nginx 2>/dev/null || { error "Nginx gagal restart."; return 1; }
+    systemctl restart haproxy 2>/dev/null || { error "HAProxy gagal restart."; return 1; }
     info "Domain diperbaiki: $domain (IP $vps_ip)."
     feat_running_service
 }
 
 feat_fix_xray() {
     echo "=== Fixx Xray ==="
-    if ! command -v xray >/dev/null 2>&1 && [[ ! -x /usr/local/bin/xray ]]; then
+    echo "Core: $(core_label)"
+    if [[ ! -x "$XRAY_BIN" ]]; then
         error "Xray belum terpasang — jalankan menu 1 dulu."
         return 1
     fi
-    build_xray_config
-    if xray -test -config /usr/local/etc/xray/config.json 2>&1 | tail -n 5; then
-        info "Config Xray valid (xray -test OK)."
-    else
-        error "Config Xray TIDAK valid — cek /usr/local/etc/xray/config.json"
+    # apply_xray: backup SEBELUM build, xray -test, rollback config lama
+    # bila validasi/start gagal, verifikasi active.
+    if ! apply_xray; then
+        error "Fixx Xray GAGAL — config lama di-rollback (lihat diagnosa di atas)."
         return 1
     fi
-    ensure_xray_logdir
-    systemctl restart xray
-    sleep 3
-    if systemctl is-active --quiet xray; then info "Xray jalan."; else error "Xray gagal jalan:"; show_xray_failure; fi
+    info "Xray jalan (config baru tervalidasi xray -test)."
     ss -tlnp 2>/dev/null | grep -E ':1000[1-5]|:10085' || warn "Port Xray 10001-10004/10085 belum LISTEN."
 }
 
@@ -6671,14 +7194,14 @@ feat_info_system() {
     echo "Uptime  : $(uptime_str)"
     echo "IP      : $(cached_public_ip)"
     echo "Domain  : $(state_get '.install.domain // "—"')"
-    echo "Xray    : $(xray version 2>/dev/null | head -n 1 || echo 'belum terpasang')"
+    echo "Xray    : $(core_label)"
     echo "Nginx   : $(nginx -v 2>&1 | head -n 1 || echo 'belum terpasang')"
 }
 
 feat_list_opensource() {
     echo "=== List Open Source & Sewa Script ==="
     echo "Komponen open source yang dipakai script ini:"
-    echo "  - Xray-core ......... $(xray version 2>/dev/null | head -n 1 || echo 'belum terpasang')"
+    echo "  - Xray (core sendiri) $(core_label)"
     echo "  - Nginx ............. $(nginx -v 2>&1 | head -n 1 || echo 'belum terpasang')"
     echo "  - acme.sh ........... $(ls ~/.acme.sh/acme.sh 2>/dev/null && echo 'terpasang' || echo 'belum terpasang')"
     echo "  - Python websockets . $(python3 -c 'import websockets; print(websockets.__version__)' 2>/dev/null || echo 'belum terpasang')"
@@ -6873,6 +7396,17 @@ feat_fix_all_services() {
     echo
     echo "=== Hasil sesudah perbaikan ==="
     feat_running_service noprompt
+    # Verifikasi akhir komponen wajib: masih OFF = BELUM SELESAI.
+    local still=()
+    chk_wsepro || still+=("WS ePRO")
+    chk_haproxy || still+=("HAProxy")
+    chk_nginx || still+=("Nginx")
+    chk_ssh_udp || still+=("SSH UDP-HC")
+    if ((${#still[@]} > 0)); then
+        error "Fixx Semua BELUM SELESAI — masih OFF: ${still[*]}"
+        return 1
+    fi
+    info "Fixx Semua selesai — komponen wajib ON."
     return 0
 }
 
@@ -7334,34 +7868,38 @@ do_check() {
     local mode domain ok=1
     mode=$(state_get '.install.mode // ""')
     domain=$(state_get '.install.domain // ""')
-    if systemctl is-active --quiet nginx 2>/dev/null; then
-        info "Nginx: berjalan"
-    else
-        error "Nginx: TIDAK berjalan — coba: systemctl start nginx"
-        ok=0
-    fi
-    if systemctl is-active --quiet haproxy 2>/dev/null; then
-        info "HAProxy: berjalan (memegang 80/443)"
-    else
-        error "HAProxy: TIDAK berjalan — SSH mentah + WS di 80/443 tidak jalan (coba menu 12 -> 10)"
-        ok=0
-    fi
-    if port_tcp 443; then
-        info "Port 443 (HAProxy): LISTEN"
-    else
-        error "Port 443: tidak ada yang mendengarkan"
-        ok=0
-    fi
-    if port_tcp 80; then
-        info "Port 80 (HAProxy): LISTEN"
-    else
-        error "Port 80: tidak ada yang mendengarkan"
-        ok=0
-    fi
-    if ssh_raw_check 80; then
-        info "SSH mentah port 80: OK (banner SSH diterima — ssh -p 80 jalan)"
-    else
-        warn "SSH mentah port 80: belum terdeteksi (kirim banner SSH, baca balasan)"
+    info "Core: $(core_label)"
+    verify_sg1_mtu "$domain" || ok=0
+    if [[ "$mode" == "domain" ]]; then
+        if systemctl is-active --quiet nginx 2>/dev/null; then
+            info "Nginx: berjalan"
+        else
+            error "Nginx: TIDAK berjalan — coba: systemctl start nginx"
+            ok=0
+        fi
+        if systemctl is-active --quiet haproxy 2>/dev/null; then
+            info "HAProxy: berjalan (memegang 80/443)"
+        else
+            error "HAProxy: TIDAK berjalan — SSH mentah + WS di 80/443 tidak jalan (coba menu 12 -> 10)"
+            ok=0
+        fi
+        if port_tcp 443; then
+            info "Port 443 (HAProxy): LISTEN"
+        else
+            error "Port 443: tidak ada yang mendengarkan"
+            ok=0
+        fi
+        if port_tcp 80; then
+            info "Port 80 (HAProxy): LISTEN"
+        else
+            error "Port 80: tidak ada yang mendengarkan"
+            ok=0
+        fi
+        if ssh_raw_check 80; then
+            info "SSH mentah port 80: OK (banner SSH diterima — ssh -p 80 jalan)"
+        else
+            warn "SSH mentah port 80: belum terdeteksi (kirim banner SSH, baca balasan)"
+        fi
     fi
     if [[ "$mode" == "domain" ]]; then
         if ssh_raw_check 443; then
@@ -7376,22 +7914,21 @@ do_check() {
         error "Xray: TIDAK berjalan — coba: systemctl status xray"
         ok=0
     fi
-    if systemctl is-active --quiet ws-epro 2>/dev/null; then
-        info "ws-epro (SSH WS): berjalan"
-    else
-        warn "ws-epro (SSH WS): TIDAK berjalan — /ssh-ws di port 80/443 tidak jalan"
-    fi
-    if port_tcp 10090; then
-        info "Port 10090 (ws-epro): LISTEN"
-    else
-        warn "Port 10090 (ws-epro): tidak LISTEN"
+    if [[ "$mode" == "domain" ]]; then
+        if systemctl is-active --quiet ws-epro 2>/dev/null && port_tcp 10090; then
+            info "ws-epro (SSH WS): berjalan (10090 LISTEN)"
+        else
+            error "ws-epro (SSH WS): TIDAK berjalan / 10090 tidak LISTEN — /ssh-ws di port 80/443 tidak jalan"
+            ok=0
+        fi
     fi
     local pp
     for pp in 10001 10002 10003 10004 10005 10006 10007 10008 10085; do
         if port_tcp "$pp"; then
             info "Port ${pp} (Xray): LISTEN"
         else
-            warn "Port ${pp} (Xray): tidak LISTEN"
+            error "Port ${pp} (Xray): tidak LISTEN"
+            ok=0
         fi
     done
     if [[ "$mode" == "domain" && -n "$domain" ]]; then
@@ -7482,10 +8019,10 @@ do_check() {
     fi
     if (( ok )); then
         info "Rantai koneksi OK — bila klien tetap tidak connect, periksa link (menu 9) & setting klien."
-    else
-        warn "Ada yang FAIL di atas — perbaiki itu dulu."
+        return 0
     fi
-    return 0
+    error "Rantai koneksi BELUM SELESAI — ada yang FAIL di atas, perbaiki itu dulu."
+    return 1
 }
 
 # -----------------------------------------------------------------------------
@@ -7503,6 +8040,8 @@ PENGGUNAAN:
 
   bash vps-manager.sh --install --mode domain --domain contoh.com --email admin@contoh.com
   bash vps-manager.sh --install --mode reality
+  (Instalasi HANYA Ubuntu 20.04 / Ubuntu 22.04 / Debian 12; core Xray
+   sendiri ROODYZAIN 26.12.22 pin SHA d88491a1, bukan Xray-core resmi.)
   bash vps-manager.sh --setup-bot --bot-token 123456:ABC-DEF --admin-chat-id 123456789
   bash vps-manager.sh --bot-check          Diagnosa bot Telegram (token, chat ID, pesan tes)
 
@@ -7593,6 +8132,8 @@ main() {
             if [[ -n "$mode" && "$mode" != "domain" && "$mode" != "reality" ]]; then
                 error "--mode harus domain atau reality."; exit 1
             fi
+            # Gate OS keras: hanya ubuntu-20.04|ubuntu-22.04|debian-12.
+            check_os_install || exit 1
             do_install "$mode" "$domain" "$email"
             ;;
         create)
